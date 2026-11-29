@@ -9,7 +9,9 @@ on:
       - ".github/workflows/build-windows.yml"
       - ".github/dependabot.yml"
       - "app.py"
+      - "app_range_ui.py"
       - "cli.py"
+      - "export_range.py"
       - "exporter_core.py"
       - "preview.py"
       - "wechat_data_dirs.py"
@@ -25,7 +27,9 @@ on:
       - ".github/workflows/build-windows.yml"
       - ".github/dependabot.yml"
       - "app.py"
+      - "app_range_ui.py"
       - "cli.py"
+      - "export_range.py"
       - "exporter_core.py"
       - "preview.py"
       - "wechat_data_dirs.py"
@@ -142,7 +146,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile app.py cli.py exporter_core.py preview.py wechat_data_dirs.py
+          python -m py_compile app.py app_range_ui.py cli.py export_range.py exporter_core.py preview.py wechat_data_dirs.py
 
       - name: Unit tests
         shell: pwsh

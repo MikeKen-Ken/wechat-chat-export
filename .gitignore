@@ -16,8 +16,12 @@ wechatauto文件下载/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.venv/
 build/
 dist/
+release/
+tools/
+*.exe
 *.spec
 
 # IDE / 系统文件
