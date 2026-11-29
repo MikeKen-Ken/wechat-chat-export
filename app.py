@@ -23,6 +23,7 @@ from exporter_core import (
     rust_silk_status,
 )
 from preview import open_chat_preview
+from app_range_ui import ExportScopePanel
 from wechat_data_dirs import choose_wechat_data_dir
 
 APP_TITLE = "微信聊天导出给大模型"
@@ -55,8 +56,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("920x730")
-        self.minsize(820, 630)
+        self.geometry("920x820")
+        self.minsize(820, 720)
 
         try:
             icon_bytes = base64.b64decode(WINDOW_ICON_PNG_BASE64)
@@ -76,7 +77,7 @@ class App(tk.Tk):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
         pad.grid_columnconfigure(0, weight=1)
-        pad.grid_rowconfigure(9, weight=1)
+        pad.grid_rowconfigure(11, weight=1)
 
         ttk.Label(
             pad,
@@ -145,8 +146,11 @@ class App(tk.Tk):
             foreground="#6b7280",
         ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(2, 0))
 
+        self.scope_panel = ExportScopePanel(pad)
+        self.scope_panel.grid(row=6, column=0, sticky="ew", pady=(0, 8))
+
         media_row = ttk.Frame(pad)
-        media_row.grid(row=6, column=0, sticky="ew", pady=(2, 2))
+        media_row.grid(row=7, column=0, sticky="ew", pady=(2, 2))
         ttk.Label(media_row, text="附带导出：").pack(side="left")
 
         self.images_var = tk.BooleanVar(value=True)
@@ -177,9 +181,9 @@ class App(tk.Tk):
         ttk.Label(
             pad,
             text="仅导出本机仍有缓存的附件；“语音转文字（本地）”默认关闭，勾选后会自动同时导出语音。",
-        ).grid(row=7, column=0, sticky="w", pady=(2, 4))
+        ).grid(row=8, column=0, sticky="w", pady=(2, 4))
 
-        ttk.Separator(pad).grid(row=8, column=0, sticky="ew", pady=10)
+        ttk.Separator(pad).grid(row=9, column=0, sticky="ew", pady=10)
 
         self.status = tk.Text(
             pad,
@@ -187,10 +191,10 @@ class App(tk.Tk):
             wrap="word",
             state="disabled",
         )
-        self.status.grid(row=9, column=0, sticky="nsew")
+        self.status.grid(row=11, column=0, sticky="nsew")
 
         bottom = ttk.Frame(pad)
-        bottom.grid(row=10, column=0, sticky="ew", pady=(10, 0))
+        bottom.grid(row=12, column=0, sticky="ew", pady=(10, 0))
         bottom.grid_columnconfigure(0, weight=1)
 
         self.clear_cache_btn = ttk.Button(
@@ -401,6 +405,11 @@ class App(tk.Tk):
             messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名。")
             return
 
+        scope_error = self.scope_panel.validate()
+        if scope_error:
+            messagebox.showwarning(APP_TITLE, scope_error)
+            return
+
         if not is_wechat_running():
             self._warn_wechat_not_running()
             return
@@ -413,6 +422,7 @@ class App(tk.Tk):
         if not self._check_media_ready(transcribe_voices):
             return
 
+        start_date, end_date, incremental = self.scope_panel.get_options()
         self._begin_export()
         self.log(f"开始导出：{name}")
 
@@ -427,12 +437,20 @@ class App(tk.Tk):
                 self.videos_var.get(),
                 transcribe_voices,
                 self.db_dir_var.get().strip() or None,
+                start_date,
+                end_date,
+                incremental,
             ),
             daemon=True,
         )
         thread.start()
 
     def start_export_all(self):
+        scope_error = self.scope_panel.validate()
+        if scope_error:
+            messagebox.showwarning(APP_TITLE, scope_error)
+            return
+
         if not is_wechat_running():
             self._warn_wechat_not_running()
             return
@@ -457,6 +475,7 @@ class App(tk.Tk):
         if not self._check_media_ready(transcribe_voices):
             return
 
+        start_date, end_date, incremental = self.scope_panel.get_options()
         self._begin_export()
         self.log("开始导出全部聊天…")
         thread = threading.Thread(
@@ -469,6 +488,9 @@ class App(tk.Tk):
                 self.videos_var.get(),
                 transcribe_voices,
                 self.db_dir_var.get().strip() or None,
+                start_date,
+                end_date,
+                incremental,
             ),
             daemon=True,
         )
@@ -502,6 +524,9 @@ class App(tk.Tk):
         export_videos,
         transcribe_voices,
         db_dir,
+        start_date=None,
+        end_date=None,
+        incremental=False,
     ):
         try:
             result = export_chat(
@@ -514,6 +539,9 @@ class App(tk.Tk):
                 export_videos=export_videos,
                 transcribe_voices=transcribe_voices,
                 db_dir=db_dir,
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
             )
             self.q.put(("done", result))
         except Exception as e:
@@ -528,6 +556,9 @@ class App(tk.Tk):
         export_videos,
         transcribe_voices,
         db_dir,
+        start_date=None,
+        end_date=None,
+        incremental=False,
     ):
         try:
             result = export_all_chats(
@@ -539,6 +570,9 @@ class App(tk.Tk):
                 export_videos=export_videos,
                 transcribe_voices=transcribe_voices,
                 db_dir=db_dir,
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
             )
             self.q.put(("all_done", result))
         except Exception as exc:
@@ -557,25 +591,8 @@ class App(tk.Tk):
                     self.export_btn.configure(state="normal")
                     self.export_all_btn.configure(state="normal")
                     self.clear_cache_btn.configure(state="normal")
-                    self.open_btn.configure(state="normal")
-                    self.preview_btn.configure(state="normal")
-
-                    stats = payload.get("media_stats") or {}
-                    media_line = (
-                        f"\n图片：{stats.get('images_exported', 0)}/"
-                        f"{stats.get('images_requested', 0)}"
-                        f"\n文件：{stats.get('files_exported', 0)}/"
-                        f"{stats.get('files_requested', 0)}"
-                        f"\n语音：{stats.get('voices_exported', 0)}/"
-                        f"{stats.get('voices_requested', 0)}"
-                        f"（WAV {stats.get('voices_decoded', 0)}）"
-                        f"\n语音转文字：{stats.get('voice_transcripts', 0)}/"
-                        f"{stats.get('voices_requested', 0)}"
-                        f"（本地 {stats.get('voice_transcripts_local', 0)}，"
-                        f"缓存 {stats.get('voice_transcripts_cached', 0)}）"
-                        f"\n视频：{stats.get('videos_exported', 0)}/"
-                        f"{stats.get('videos_requested', 0)}"
-                    )
+                    out_exists = Path(payload["output_dir"]).exists()
+                    self.open_btn.configure(state="normal" if out_exists else "disabled")
 
                     cleanup_ok = payload.get("sensitive_cache_cleanup", True)
                     cleanup_error = payload.get("sensitive_cache_cleanup_error")
@@ -593,12 +610,52 @@ class App(tk.Tk):
                         if cleanup_ok
                         else messagebox.showwarning
                     )
+
+                    if payload.get("no_new_messages") or payload.get("no_matching_messages"):
+                        self.preview_btn.configure(state="disabled")
+                        empty_msg = (
+                            "没有发现上次断点之后的新增消息，本次未生成新的增量文件。"
+                            if payload.get("no_new_messages")
+                            else "所选日期范围内没有符合条件的消息。"
+                        )
+                        show_result(
+                            APP_TITLE,
+                            f"{empty_msg}\n\n"
+                            f"会话：{payload['chat_name']}\n"
+                            f"导出范围：{payload.get('scope_label') or '全部记录'}"
+                            f"{cleanup_note}",
+                        )
+                        continue
+
+                    self.preview_btn.configure(state="normal")
+                    stats = payload.get("media_stats") or {}
+                    media_line = (
+                        f"\n图片：{stats.get('images_exported', 0)}/"
+                        f"{stats.get('images_requested', 0)}"
+                        f"\n文件：{stats.get('files_exported', 0)}/"
+                        f"{stats.get('files_requested', 0)}"
+                        f"\n语音：{stats.get('voices_exported', 0)}/"
+                        f"{stats.get('voices_requested', 0)}"
+                        f"（WAV {stats.get('voices_decoded', 0)}）"
+                        f"\n语音转文字：{stats.get('voice_transcripts', 0)}/"
+                        f"{stats.get('voices_requested', 0)}"
+                        f"（本地 {stats.get('voice_transcripts_local', 0)}，"
+                        f"缓存 {stats.get('voice_transcripts_cached', 0)}）"
+                        f"\n视频：{stats.get('videos_exported', 0)}/"
+                        f"{stats.get('videos_requested', 0)}"
+                    )
+                    scope_line = (
+                        f"\n导出范围：{payload.get('scope_label')}"
+                        if payload.get("export_mode") not in (None, "full")
+                        else ""
+                    )
                     show_result(
                         APP_TITLE,
                         f"导出完成。\n\n"
                         f"类型：{'群聊' if payload['is_group'] else '私聊'}\n"
                         f"消息数：{payload['message_count']}\n"
                         f"会话：{payload['chat_name']}"
+                        f"{scope_line}"
                         f"{media_line}\n\n"
                         "已生成 TXT、Markdown 和 JSON。"
                         f"{cleanup_note}",
@@ -756,11 +813,20 @@ class App(tk.Tk):
         if not folder:
             return
 
-        json_path = Path(folder) / "chat_full_parsed.json"
-        if not json_path.is_file():
+        json_path = None
+        for candidate in (
+            "chat_full_parsed.json",
+            "chat_delta_parsed.json",
+            "chat_range_parsed.json",
+        ):
+            p = Path(folder) / candidate
+            if p.is_file():
+                json_path = p
+                break
+        if json_path is None:
             messagebox.showwarning(
                 APP_TITLE,
-                "这个文件夹里没有找到 chat_full_parsed.json。\n\n"
+                "这个文件夹里没有找到可预览的导出 JSON 文件（chat_full_parsed.json / chat_delta_parsed.json / chat_range_parsed.json）。\n\n"
                 "请选择一个具体的聊天导出文件夹。",
             )
             return

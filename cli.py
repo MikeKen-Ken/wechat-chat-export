@@ -77,6 +77,21 @@ if __name__ == "__main__":
             "默认自动探测；数据目录被自行迁移过、或自动探测读到错误副本时指定。"
         ),
     )
+    p.add_argument(
+        "--start-date",
+        default=None,
+        help="开始日期（含），格式 YYYY-MM-DD（例如 2026-11-01）",
+    )
+    p.add_argument(
+        "--end-date",
+        default=None,
+        help="结束日期（含），格式 YYYY-MM-DD（例如 2026-11-29）",
+    )
+    p.add_argument(
+        "--incremental",
+        action="store_true",
+        help="仅导出上次断点之后的新增消息，输出到独立 delta_* 文件夹",
+    )
     a = p.parse_args()
 
     if a.limit is not None and a.limit <= 0:
@@ -120,6 +135,9 @@ if __name__ == "__main__":
             transcribe_voices=a.transcribe_voices,
             db_dir=a.db_dir,
             limit=a.limit,
+            start_date=a.start_date,
+            end_date=a.end_date,
+            incremental=a.incremental,
         )
         print(
             f"可可靠识别会话 {result['discovered_total']}，"
@@ -159,5 +177,12 @@ if __name__ == "__main__":
         export_videos=(a.videos or a.media),
         transcribe_voices=a.transcribe_voices,
         db_dir=a.db_dir,
+        start_date=a.start_date,
+        end_date=a.end_date,
+        incremental=a.incremental,
     )
+    if result.get("no_new_messages"):
+        print("没有新增消息，跳过本次增量导出。")
+    elif result.get("no_matching_messages"):
+        print("指定日期范围内没有符合条件的消息。")
     print(result)

@@ -27,6 +27,13 @@ import zstandard as zstd
 from wechatauto import MediaDownloader, WeChatDB
 from PIL import Image, ImageStat
 
+from export_range import (
+    extract_watermark_from_row,
+    parse_date_range,
+    plan_export_scope,
+    save_watermark,
+)
+
 APP_VERSION = "1.4.0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
@@ -2451,11 +2458,19 @@ def _relativize_media(chat_dir: Path, media: dict):
     return media
 
 
-def _write_txt(parsed: list[dict], path: Path, is_group: bool, target_name: str):
+def _write_txt(
+    parsed: list[dict],
+    path: Path,
+    is_group: bool,
+    target_name: str,
+    scope_note: str | None = None,
+):
     with path.open("w", encoding="utf-8-sig", newline="\n") as f:
         f.write(f"WeChat Chat Export for LLM v{APP_VERSION}\n")
         f.write(f"会话类型：{'群聊' if is_group else '私聊'}\n")
         f.write(f"会话名称：{target_name}\n")
+        if scope_note:
+            f.write(f"导出范围：{scope_note}\n")
         f.write(f"消息总数：{len(parsed)}\n")
         f.write("=" * 70 + "\n\n")
         last_date = None
@@ -2481,11 +2496,19 @@ def _md_message_content(content: str) -> str:
     return (content or "").replace("\n", "  \n")
 
 
-def _write_markdown(parsed: list[dict], path: Path, is_group: bool, target_name: str):
+def _write_markdown(
+    parsed: list[dict],
+    path: Path,
+    is_group: bool,
+    target_name: str,
+    scope_note: str | None = None,
+):
     with path.open("w", encoding="utf-8", newline="\n") as f:
         f.write(f"# {target_name}\n\n")
         f.write(f"- 导出器：WeChat Chat Export for LLM v{APP_VERSION}\n")
         f.write(f"- 会话类型：{'群聊' if is_group else '私聊'}\n")
+        if scope_note:
+            f.write(f"- 导出范围：{scope_note}\n")
         f.write(f"- 消息总数：{len(parsed)}\n\n")
         last_date = None
         for m in parsed:
@@ -2524,6 +2547,20 @@ def _write_markdown(parsed: list[dict], path: Path, is_group: bool, target_name:
                 f.write(f"> {label}：{_md_message_content(transcript)}\n\n")
 
 
+def _empty_media_stats() -> dict:
+    return {
+        "images_requested": 0, "images_exported": 0,
+        "files_requested": 0, "files_exported": 0,
+        "voices_requested": 0, "voices_exported": 0, "voices_decoded": 0,
+        "voice_transcripts": 0,
+        "voice_transcripts_native": 0,
+        "voice_transcripts_local": 0,
+        "voice_transcripts_cached": 0,
+        "voice_transcripts_failed": 0,
+        "videos_requested": 0, "videos_exported": 0,
+    }
+
+
 def _export_chat_impl(
     keyword: str | None = None,
     out_root="exports",
@@ -2539,6 +2576,9 @@ def _export_chat_impl(
     contact=None,
     folder_name=None,
     index_cache=None,
+    start_date=None,
+    end_date=None,
+    incremental=False,
 ):
     def log(msg):
         if progress:
@@ -2546,6 +2586,8 @@ def _export_chat_impl(
 
     if transcribe_voices:
         export_voices = True
+
+    parse_date_range(start_date, end_date)
 
     if db is None:
         if db_dir:
@@ -2572,8 +2614,49 @@ def _export_chat_impl(
         raise EmptyConversationError("没有读取到该会话的消息。")
 
     out_root = Path(out_root)
-    chat_dir = out_root / safe_folder_name(folder_name or target_name)
+    base_chat_dir = out_root / safe_folder_name(folder_name or target_name)
+    plan = plan_export_scope(
+        rows,
+        out_root=out_root,
+        base_chat_dir=base_chat_dir,
+        username=username,
+        start_date=start_date,
+        end_date=end_date,
+        incremental=incremental,
+    )
+    if plan.empty_reason is not None:
+        if plan.empty_reason == "no_new_messages":
+            last_text = (
+                (plan.watermark_before or {}).get("last_time_text")
+                or str((plan.watermark_before or {}).get("last_sort_seq") or "")
+            )
+            log(f"没有新增消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
+        else:
+            log(f"{plan.scope_label}：没有符合条件的消息，跳过导出。")
+        return {
+            "chat_name": target_name,
+            "is_group": is_group,
+            "message_count": 0,
+            "total_chat_messages": plan.total_rows,
+            "export_mode": plan.mode,
+            "scope_label": plan.scope_label,
+            "no_new_messages": plan.empty_reason == "no_new_messages",
+            "no_matching_messages": plan.empty_reason == "no_matching_messages",
+            "watermark_before": plan.watermark_before,
+            "watermark_after": plan.watermark_before,
+            "sender_resolution_counts": {},
+            "media_stats": _empty_media_stats(),
+            "output_dir": str(base_chat_dir.resolve()),
+            "txt": None,
+            "md": None,
+            "json": None,
+        }
+
+    rows = plan.rows
+    chat_dir = plan.target_dir
     chat_dir.mkdir(parents=True, exist_ok=True)
+    if plan.mode != "full":
+        log(f"{plan.scope_label}：命中 {len(rows)}/{plan.total_rows} 条消息。")
 
     cache = index_cache if index_cache is not None else {}
     if "identity_bundle" in cache:
@@ -2644,17 +2727,7 @@ def _export_chat_impl(
             f"{summary}。请查看 JSON 的 source_db、real_sender_id、sender_username、sender_status。"
         )
 
-    media_stats = {
-        "images_requested": 0, "images_exported": 0,
-        "files_requested": 0, "files_exported": 0,
-        "voices_requested": 0, "voices_exported": 0, "voices_decoded": 0,
-        "voice_transcripts": 0,
-        "voice_transcripts_native": 0,
-        "voice_transcripts_local": 0,
-        "voice_transcripts_cached": 0,
-        "voice_transcripts_failed": 0,
-        "videos_requested": 0, "videos_exported": 0,
-    }
+    media_stats = _empty_media_stats()
 
     if export_images or export_files or export_voices or export_videos:
         if "media_downloader" in cache:
@@ -2880,22 +2953,51 @@ def _export_chat_impl(
     if transcribe_voices and 'asr_cache_dirty' in locals() and asr_cache_dirty and asr_cache_path:
         _save_asr_cache(asr_cache_path, asr_cache)
 
-    txt_path = chat_dir / "chat_full_for_llm.txt"
-    md_path = chat_dir / "chat_full_for_llm.md"
-    json_path = chat_dir / "chat_full_parsed.json"
-    _write_txt(parsed, txt_path, is_group, target_name)
-    _write_markdown(parsed, md_path, is_group, target_name)
+    txt_path = chat_dir / f"{plan.file_prefix}_for_llm.txt"
+    md_path = chat_dir / f"{plan.file_prefix}_for_llm.md"
+    json_path = chat_dir / f"{plan.file_prefix}_parsed.json"
+    scope_note = plan.scope_label if plan.mode != "full" else None
+    _write_txt(parsed, txt_path, is_group, target_name, scope_note=scope_note)
+    _write_markdown(parsed, md_path, is_group, target_name, scope_note=scope_note)
+
+    watermark_after = plan.watermark_before
+    if plan.should_update_watermark and rows:
+        watermark_after = extract_watermark_from_row(
+            rows[-1],
+            target_name,
+            plan.mode,
+            chat_dir.name if plan.mode != "full" else None,
+        )
+
+    date_range_meta = (
+        {
+            "start_date": plan.date_range.start_date,
+            "end_date": plan.date_range.end_date,
+        }
+        if plan.date_range is not None
+        else None
+    )
+
     with json_path.open("w", encoding="utf-8-sig") as f:
         json.dump({
             "exporter_version": APP_VERSION,
             "chat_type": "group" if is_group else "private",
             "chat_name": target_name,
+            "export_mode": plan.mode,
+            "scope_label": plan.scope_label,
+            "date_range": date_range_meta,
+            "total_chat_messages": plan.total_rows,
             "message_count": len(parsed),
+            "watermark_before": plan.watermark_before,
+            "watermark_after": watermark_after,
             "type_counts": type_counts,
             "sender_resolution_counts": dict(sender_counts),
             "media_stats": media_stats,
             "messages": parsed,
         }, f, ensure_ascii=False, indent=2)
+
+    if plan.should_update_watermark and watermark_after is not None:
+        save_watermark(out_root, username, watermark_after)
 
     log(f"完成：{len(parsed)} 条消息")
     summaries = [
@@ -2933,6 +3035,13 @@ def _export_chat_impl(
         "chat_name": target_name,
         "is_group": is_group,
         "message_count": len(parsed),
+        "total_chat_messages": plan.total_rows,
+        "export_mode": plan.mode,
+        "scope_label": plan.scope_label,
+        "no_new_messages": False,
+        "no_matching_messages": False,
+        "watermark_before": plan.watermark_before,
+        "watermark_after": watermark_after,
         "sender_resolution_counts": dict(sender_counts),
         "media_stats": media_stats,
         "output_dir": str(chat_dir.resolve()),
@@ -3157,8 +3266,13 @@ def _write_all_chats_index(out_root: Path, chats: list[dict], meta: dict):
     for item in chats:
         label = str(item.get("name") or item["username"]).replace("|", "\\|")
         if item["status"] == "exported":
-            href = _markdown_href(item["folder"])
-            status = f"[{item['folder']}]({href})"
+            rel_target = item.get("relative_folder") or item["folder"]
+            href = _markdown_href(rel_target)
+            status = f"[{rel_target}]({href})"
+        elif item["status"] == "skipped_up_to_date":
+            status = "无新增消息"
+        elif item["status"] == "skipped_empty_range":
+            status = "范围内无消息"
         elif item["status"] == "skipped_empty":
             status = "无消息"
         else:
@@ -3187,6 +3301,9 @@ def _export_all_chats_impl(
     db_dir=None,
     workdir=None,
     limit=None,
+    start_date=None,
+    end_date=None,
+    incremental=False,
 ):
     def log(message):
         if progress:
@@ -3194,6 +3311,8 @@ def _export_all_chats_impl(
 
     if transcribe_voices:
         export_voices = True
+
+    parse_date_range(start_date, end_date)
 
     if db_dir:
         db_dir = resolve_db_dir(db_dir)
@@ -3266,6 +3385,9 @@ def _export_all_chats_impl(
                 contact=contact,
                 folder_name=folder,
                 index_cache=index_cache,
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
             )
         except EmptyConversationError as exc:
             entry["status"] = "skipped_empty"
@@ -3278,18 +3400,36 @@ def _export_all_chats_impl(
             failed += 1
             log(f"该会话导出失败，继续下一个：{entry['error']}")
         else:
-            entry.update({
-                "status": "exported",
-                "message_count": result["message_count"],
-                "output_dir": result["output_dir"],
-                "txt": result["txt"],
-                "md": result["md"],
-                "json": result["json"],
-                "media_stats": result["media_stats"],
-                "sender_resolution_counts": result["sender_resolution_counts"],
-            })
-            exported += 1
-            total_messages += result["message_count"]
+            if result.get("no_new_messages"):
+                entry["status"] = "skipped_up_to_date"
+                skipped_empty += 1
+            elif result.get("no_matching_messages"):
+                entry["status"] = "skipped_empty_range"
+                skipped_empty += 1
+            else:
+                rel_folder = folder
+                try:
+                    rel_folder = (
+                        Path(result["output_dir"])
+                        .resolve()
+                        .relative_to(out_root.resolve())
+                        .as_posix()
+                    )
+                except Exception:
+                    pass
+                entry.update({
+                    "status": "exported",
+                    "relative_folder": rel_folder,
+                    "message_count": result["message_count"],
+                    "output_dir": result["output_dir"],
+                    "txt": result["txt"],
+                    "md": result["md"],
+                    "json": result["json"],
+                    "media_stats": result["media_stats"],
+                    "sender_resolution_counts": result["sender_resolution_counts"],
+                })
+                exported += 1
+                total_messages += result["message_count"]
 
         results.append(entry)
 
@@ -3308,6 +3448,9 @@ def _export_all_chats_impl(
         "export_voices": bool(export_voices),
         "export_videos": bool(export_videos),
         "transcribe_voices": bool(transcribe_voices),
+        "start_date": start_date,
+        "end_date": end_date,
+        "incremental": bool(incremental),
     }
     index_json, index_md = _write_all_chats_index(out_root, results, meta)
     log(
@@ -3335,8 +3478,12 @@ def export_all_chats(
     transcribe_voices=False,
     db_dir=None,
     limit=None,
+    start_date=None,
+    end_date=None,
+    incremental=False,
 ):
     """Export all reliably identified local private/group conversations."""
+    parse_date_range(start_date, end_date)
     if limit is not None:
         try:
             limit = int(limit)
@@ -3369,6 +3516,9 @@ def export_all_chats(
                 db_dir=db_dir,
                 workdir=str(workdir),
                 limit=limit,
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -3393,7 +3543,11 @@ def export_chat(
     export_videos=False,
     transcribe_voices=False,
     db_dir=None,
+    start_date=None,
+    end_date=None,
+    incremental=False,
 ):
+    parse_date_range(start_date, end_date)
     # 导出前顺便清理本项目上次异常退出留下、且已确认失效的工作目录。
     stale_report = clear_current_sensitive_cache()
     if progress and stale_report.get("removed"):
@@ -3422,6 +3576,9 @@ def export_chat(
                 transcribe_voices=transcribe_voices,
                 db_dir=db_dir,
                 workdir=str(workdir),
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
             )
     except BaseException:
         # KeyboardInterrupt / SystemExit 也先尽力删除本次敏感工作目录，再原样抛出。
