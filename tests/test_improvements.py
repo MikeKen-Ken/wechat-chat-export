@@ -346,7 +346,7 @@ class LlmFormatterAndConfigTests(unittest.TestCase):
             cfg_path = Path(td) / "settings.json"
             defaults = app_config.load_settings(cfg_path)
             self.assertEqual(defaults["asr_model"], "")
-            for flag in ("images", "files", "voices", "videos", "transcribe"):
+            for flag in ("images", "files", "voices", "videos", "transcribe", "llm_compact"):
                 self.assertTrue(defaults[flag], f"{flag} should default to True")
             app_config.save_settings({"asr_model": "qwen3_asr", "split_chars": 50000, "llm_compact": True}, cfg_path)
             loaded = app_config.load_settings(cfg_path)

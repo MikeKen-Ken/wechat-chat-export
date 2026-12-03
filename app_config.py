@@ -21,7 +21,7 @@ DEFAULT_SETTINGS = {
     "asr_model": "",
     "asr_hotwords": "",
     "retranscribe": False,
-    "llm_compact": False,
+    "llm_compact": True,
     "split_chars": 0,
 }
 
