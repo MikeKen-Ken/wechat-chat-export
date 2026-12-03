@@ -37,6 +37,8 @@ from export_range import (
     save_watermark,
 )
 from llm_formatter import (
+    _msg_dedup_key,
+    _msg_sort_key,
     merge_chat_exports,
     split_text_by_date_chunks,
     write_llm_compact_txt,
@@ -2723,6 +2725,7 @@ def _export_chat_impl(
             "chat_name": target_name,
             "is_group": is_group,
             "message_count": 0,
+            "added_message_count": 0,
             "total_chat_messages": plan.total_rows,
             "export_mode": plan.mode,
             "scope_label": plan.scope_label,
@@ -3163,20 +3166,77 @@ def _export_chat_impl(
     txt_path = chat_dir / f"{plan.file_prefix}_for_llm.txt"
     md_path = chat_dir / f"{plan.file_prefix}_for_llm.md"
     json_path = chat_dir / f"{plan.file_prefix}_parsed.json"
-    scope_note = plan.scope_label if plan.mode != "full" else None
-    _write_txt(parsed, txt_path, is_group, target_name, scope_note=scope_note)
-    _write_markdown(parsed, md_path, is_group, target_name, scope_note=scope_note)
+
+    added_count = len(parsed)
+    final_messages = parsed
+    final_type_counts = type_counts
+    final_sender_counts = dict(sender_counts)
+    merged_from_existing = False
+
+    if plan.mode == "incremental" and json_path.is_file():
+        try:
+            existing_data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            log(f"读取已有主文件失败，将备份原文件后重建：{exc}")
+            try:
+                backup_path = json_path.with_suffix(".json.bak")
+                shutil.copy2(json_path, backup_path)
+            except OSError:
+                pass
+            existing_data = None
+
+        if isinstance(existing_data, dict) and isinstance(existing_data.get("messages"), list):
+            merged_map = {}
+            for old_msg in existing_data["messages"]:
+                if isinstance(old_msg, dict):
+                    merged_map[_msg_dedup_key(old_msg)] = old_msg
+            for new_msg in parsed:
+                merged_map[_msg_dedup_key(new_msg)] = new_msg
+            final_messages = sorted(merged_map.values(), key=_msg_sort_key)
+
+            recomputed_types = {}
+            recomputed_senders = Counter()
+            for m in final_messages:
+                t_key = str(low_type(m.get("type_code")))
+                recomputed_types[t_key] = recomputed_types.get(t_key, 0) + 1
+                recomputed_senders[m.get("sender_status") or "resolved"] += 1
+            final_type_counts = recomputed_types
+            final_sender_counts = dict(recomputed_senders)
+            merged_from_existing = True
+
+    scope_note = plan.scope_label if plan.mode == "range" else None
+
+    def _atomic_write_via_tmp(target_path: Path, writer_fn):
+        tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+        try:
+            writer_fn(tmp_path)
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    _atomic_write_via_tmp(
+        txt_path,
+        lambda p: _write_txt(final_messages, p, is_group, target_name, scope_note=scope_note),
+    )
+    _atomic_write_via_tmp(
+        md_path,
+        lambda p: _write_markdown(final_messages, p, is_group, target_name, scope_note=scope_note),
+    )
 
     compact_txt_path = None
     if llm_compact:
         compact_txt_path = chat_dir / f"{plan.file_prefix}_for_llm_compact.txt"
-        write_llm_compact_txt(
-            parsed,
+        _atomic_write_via_tmp(
             compact_txt_path,
-            is_group,
-            target_name,
-            app_version=APP_VERSION,
-            scope_note=scope_note,
+            lambda p: write_llm_compact_txt(
+                final_messages,
+                p,
+                is_group,
+                target_name,
+                app_version=APP_VERSION,
+                scope_note=scope_note,
+            ),
         )
 
     chunk_files: list[Path] = []
@@ -3190,7 +3250,7 @@ def _export_chat_impl(
             rows[-1],
             target_name,
             plan.mode,
-            chat_dir.name if plan.mode != "full" else None,
+            None,
         )
 
     date_range_meta = (
@@ -3202,28 +3262,36 @@ def _export_chat_impl(
         else None
     )
 
-    with json_path.open("w", encoding="utf-8-sig") as f:
-        json.dump({
-            "exporter_version": APP_VERSION,
-            "chat_type": "group" if is_group else "private",
-            "chat_name": target_name,
-            "export_mode": plan.mode,
-            "scope_label": plan.scope_label,
-            "date_range": date_range_meta,
-            "total_chat_messages": plan.total_rows,
-            "message_count": len(parsed),
-            "watermark_before": plan.watermark_before,
-            "watermark_after": watermark_after,
-            "type_counts": type_counts,
-            "sender_resolution_counts": dict(sender_counts),
-            "media_stats": media_stats,
-            "messages": parsed,
-        }, f, ensure_ascii=False, indent=2)
+    def _write_json_payload(p: Path):
+        with p.open("w", encoding="utf-8-sig") as f:
+            json.dump({
+                "exporter_version": APP_VERSION,
+                "chat_type": "group" if is_group else "private",
+                "chat_name": target_name,
+                "export_mode": "full" if merged_from_existing else plan.mode,
+                "scope_label": "全部记录（含增量更新）" if merged_from_existing else plan.scope_label,
+                "last_export_mode": plan.mode,
+                "date_range": date_range_meta,
+                "total_chat_messages": plan.total_rows,
+                "message_count": len(final_messages),
+                "added_message_count": added_count,
+                "watermark_before": plan.watermark_before,
+                "watermark_after": watermark_after,
+                "type_counts": final_type_counts,
+                "sender_resolution_counts": final_sender_counts,
+                "media_stats": media_stats,
+                "messages": final_messages,
+            }, f, ensure_ascii=False, indent=2)
+
+    _atomic_write_via_tmp(json_path, _write_json_payload)
 
     if plan.should_update_watermark and watermark_after is not None:
         save_watermark(out_root, username, watermark_after)
 
-    log(f"完成：{len(parsed)} 条消息")
+    if plan.mode == "incremental" and merged_from_existing:
+        log(f"增量追加完成：本次新增 {added_count} 条，已更新原文件（当前共 {len(final_messages)} 条消息）")
+    else:
+        log(f"完成：{len(final_messages)} 条消息")
     summaries = [
         (export_images, "图片", "images", image_failures if 'image_failures' in locals() else Counter()),
         (export_files, "文件", "files", file_failures if 'file_failures' in locals() else Counter()),
@@ -3259,7 +3327,8 @@ def _export_chat_impl(
     return {
         "chat_name": target_name,
         "is_group": is_group,
-        "message_count": len(parsed),
+        "message_count": len(final_messages),
+        "added_message_count": added_count,
         "total_chat_messages": plan.total_rows,
         "export_mode": plan.mode,
         "scope_label": plan.scope_label,
@@ -3267,7 +3336,7 @@ def _export_chat_impl(
         "no_matching_messages": False,
         "watermark_before": plan.watermark_before,
         "watermark_after": watermark_after,
-        "sender_resolution_counts": dict(sender_counts),
+        "sender_resolution_counts": final_sender_counts,
         "media_stats": media_stats,
         "output_dir": str(chat_dir.resolve()),
         "txt": str(txt_path.resolve()),
