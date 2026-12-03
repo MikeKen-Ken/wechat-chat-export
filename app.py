@@ -456,15 +456,23 @@ class App(tk.Tk):
             "查看所有已导出过的聊天、条数和上次导到的日期，双击即可续导新增消息。",
         )
 
-        self.export_btn = ttk.Button(row, text="开始导出", command=self.start_export)
+        self.export_btn = ttk.Button(row, text="导出当前会话", command=self.start_export)
         self.export_btn.grid(row=0, column=4)
+        _ToolTip(
+            self.export_btn,
+            "只导出左侧选中的这 1 位好友或群聊，时间范围由下方「导出范围」决定。",
+        )
 
         self.export_all_btn = ttk.Button(
             row,
-            text="导出全部聊天",
+            text="批量导出全部好友",
             command=self.start_export_all,
         )
         self.export_all_btn.grid(row=0, column=5, padx=(6, 0))
+        _ToolTip(
+            self.export_all_btn,
+            "忽略左侧输入框，将微信里所有聊过天的好友和群聊一次性全部批量导出（耗时较长，请按需使用）。",
+        )
 
         self.history_status_label = ttk.Label(
             pad,
@@ -1024,7 +1032,7 @@ class App(tk.Tk):
             self.scope_panel._sync_state()
             self._remember_chat(cname, rec.get("username") or "", bool(rec.get("is_group")))
             self._refresh_history_and_combo()
-            self.log(f"已从导出记录选中「{cname}」并切换到「仅导出新增」，点击「开始导出」即可只导新增。")
+            self.log(f"已从导出记录选中「{cname}」并切换到「仅导出新增」，点击「导出当前会话」即可只导新增。")
 
     def show_feature_help(self):
         messagebox.showinfo(
