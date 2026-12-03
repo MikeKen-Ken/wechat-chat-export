@@ -6,8 +6,11 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 
 from export_range import _safe_int
+
+_DATE_BANNER_RE = re.compile(r"^========== (\d{4}-\d{2}-\d{2}) ==========", re.M)
 
 
 def _parse_msg_timestamp(time_text: str) -> int | None:
@@ -144,16 +147,41 @@ def write_llm_compact_txt(
     return path
 
 
+def _chunk_date_bounds(chunk_text: str) -> tuple[str | None, str | None, int]:
+    dates = _DATE_BANNER_RE.findall(chunk_text)
+    if not dates:
+        return None, None, 0
+    unique_dates = list(dict.fromkeys(dates))
+    return unique_dates[0], unique_dates[-1], len(unique_dates)
+
+
+def _clear_ai_parts_dir(parts_dir: Path):
+    if not parts_dir.is_dir():
+        return
+    for item in parts_dir.iterdir():
+        if item.is_file() and (item.suffix.lower() == ".txt" or item.name == "00_索引_发给AI先看这个.md"):
+            try:
+                item.unlink()
+            except OSError:
+                pass
+
+
 def split_text_by_date_chunks(
     text_path: Path,
     max_chars: int,
 ) -> list[Path]:
-    """Split an exported TXT file into <= max_chars chunks along date/line boundaries."""
-    if not max_chars or max_chars <= 0:
+    """Split an exported TXT file into ai_parts/ chunks with date filenames and AI index.
+
+    - max_chars == 0: disabled, returns [].
+    - max_chars == -1: split by calendar month (YYYY-MM).
+    - max_chars > 0: split along date boundaries up to max_chars per part.
+    """
+    if max_chars is None or int(max_chars) == 0:
         return []
+    max_chars = int(max_chars)
     text_path = Path(text_path)
     full_text = text_path.read_text(encoding="utf-8-sig")
-    if len(full_text) <= max_chars:
+    if max_chars > 0 and len(full_text) <= max_chars:
         return []
 
     sep = "=" * 70
@@ -165,7 +193,6 @@ def split_text_by_date_chunks(
         header = full_text[:end_sep].rstrip() + "\n\n"
         body = full_text[end_sep:].lstrip("\r\n")
 
-    # Split body into date sections first; if a single day exceeds max_chars, split by lines.
     blocks: list[str] = []
     current_lines: list[str] = []
     for line in body.splitlines(keepends=True):
@@ -177,54 +204,123 @@ def split_text_by_date_chunks(
     if current_lines:
         blocks.append("".join(current_lines))
 
-    normalized_blocks: list[str] = []
-    budget = max(1000, int(max_chars) - len(header) - 80)
-    for blk in blocks:
-        if len(blk) <= budget:
-            normalized_blocks.append(blk)
-            continue
-        sub_buf: list[str] = []
-        sub_len = 0
-        for line in blk.splitlines(keepends=True):
-            if sub_buf and sub_len + len(line) > budget:
+    chunks_with_tags: list[tuple[str, str | None]] = []
+
+    if max_chars == -1:
+        month_groups: dict[str, list[str]] = {}
+        current_month = "undated"
+        for blk in blocks:
+            m = _DATE_BANNER_RE.search(blk)
+            if m:
+                current_month = m.group(1)[:7]
+            month_groups.setdefault(current_month, []).append(blk)
+        if len(month_groups) <= 1 and len(full_text) <= 50000:
+            return []
+        for month_key, blks in month_groups.items():
+            joined = "".join(blks).strip("\r\n")
+            if joined:
+                chunks_with_tags.append((joined, month_key if month_key != "undated" else None))
+    else:
+        normalized_blocks: list[str] = []
+        budget = max(1000, max_chars - len(header) - 100)
+        for blk in blocks:
+            if len(blk) <= budget:
+                normalized_blocks.append(blk)
+                continue
+            sub_buf: list[str] = []
+            sub_len = 0
+            for line in blk.splitlines(keepends=True):
+                if sub_buf and sub_len + len(line) > budget:
+                    normalized_blocks.append("".join(sub_buf))
+                    sub_buf = [line]
+                    sub_len = len(line)
+                else:
+                    sub_buf.append(line)
+                    sub_len += len(line)
+            if sub_buf:
                 normalized_blocks.append("".join(sub_buf))
-                sub_buf = [line]
-                sub_len = len(line)
+
+        cur: list[str] = []
+        cur_len = 0
+        for blk in normalized_blocks:
+            if cur and cur_len + len(blk) > budget:
+                chunks_with_tags.append(("".join(cur).strip("\r\n"), None))
+                cur = [blk]
+                cur_len = len(blk)
             else:
-                sub_buf.append(line)
-                sub_len += len(line)
-        if sub_buf:
-            normalized_blocks.append("".join(sub_buf))
+                cur.append(blk)
+                cur_len += len(blk)
+        if cur:
+            chunks_with_tags.append(("".join(cur).strip("\r\n"), None))
 
-    chunks: list[str] = []
-    cur: list[str] = []
-    cur_len = 0
-    for blk in normalized_blocks:
-        if cur and cur_len + len(blk) > budget:
-            chunks.append("".join(cur).strip("\r\n"))
-            cur = [blk]
-            cur_len = len(blk)
-        else:
-            cur.append(blk)
-            cur_len += len(blk)
-    if cur:
-        chunks.append("".join(cur).strip("\r\n"))
+    if not chunks_with_tags:
+        return []
 
-    # Remove stale parts from previous runs with the same stem.
-    stem = text_path.stem
-    for stale in text_path.parent.glob(f"{stem}_part*.txt"):
+    parts_dir = text_path.parent / "ai_parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    _clear_ai_parts_dir(parts_dir)
+    # Remove any legacy root-level *_part*.txt from earlier versions.
+    for stale in text_path.parent.glob(f"{text_path.stem}_part*.txt"):
         try:
             stale.unlink()
         except OSError:
             pass
 
     out_paths: list[Path] = []
-    total = len(chunks)
-    for i, chunk in enumerate(chunks, 1):
-        part_path = text_path.parent / f"{stem}_part{i:02d}.txt"
-        part_header = f"{header}[Part {i}/{total}]\n\n" if header else f"[Part {i}/{total}]\n\n"
+    index_rows: list[str] = []
+    total = len(chunks_with_tags)
+    last_known_date: str | None = None
+
+    for i, (chunk, month_tag) in enumerate(chunks_with_tags, 1):
+        start_d, end_d, day_count = _chunk_date_bounds(chunk)
+        if start_d:
+            last_known_date = end_d or start_d
+        elif last_known_date:
+            start_d = end_d = last_known_date
+
+        if month_tag:
+            fname = f"{i:02d}_{month_tag}.txt"
+            range_label = f"{start_d} ～ {end_d}" if start_d and end_d else month_tag
+        elif start_d and end_d and start_d != end_d:
+            fname = f"{i:02d}_{start_d}_to_{end_d}.txt"
+            range_label = f"{start_d} ～ {end_d}"
+        elif start_d:
+            fname = f"{i:02d}_{start_d}.txt"
+            range_label = start_d
+        else:
+            fname = f"{i:02d}_part.txt"
+            range_label = "未标日期"
+
+        part_path = parts_dir / fname
+        if part_path.exists():
+            part_path = parts_dir / f"{i:02d}_{part_path.stem.split('_', 1)[1]}_seg{i}.txt"
+
+        part_header = (
+            f"{header}[分段 {i}/{total} | 日期范围：{range_label} | 约 {len(chunk):,} 字]\n\n"
+            if header
+            else f"[分段 {i}/{total} | 日期范围：{range_label} | 约 {len(chunk):,} 字]\n\n"
+        )
         part_path.write_text(part_header + chunk + "\n", encoding="utf-8-sig", newline="\n")
         out_paths.append(part_path)
+        index_rows.append(
+            f"| {i} | `{part_path.name}` | {range_label} | {day_count or '续'} | {len(chunk):,} |"
+        )
+
+    index_path = parts_dir / "00_索引_发给AI先看这个.md"
+    index_lines = [
+        f"# AI 分段阅读索引（共 {total} 个分段）",
+        "",
+        f"- 来源文件：`{text_path.name}`",
+        "- 建议用法：按时间顺序把下面的分段逐个发给 AI，最后让 AI 汇总需求清单。",
+        "",
+        "> 推荐提示词：「这是一份微信聊天记录的分段，请提取其中客户口头提到、但正式文档里可能漏掉的所有需求、修改意见、时间约定与待确认问题，按日期和模块列成清单。」",
+        "",
+        "| 序号 | 文件名 | 日期范围 | 包含天数 | 字数 |",
+        "| ---: | --- | --- | ---: | ---: |",
+        *index_rows,
+        "",
+    ]
+    index_path.write_text("\n".join(index_lines), encoding="utf-8", newline="\n")
     return out_paths
 
 
@@ -348,9 +444,9 @@ def merge_chat_exports(
         )
 
     chunk_paths: list[Path] = []
-    if split_chars and split_chars > 0:
+    if split_chars and int(split_chars) != 0:
         chunk_target = compact_path or txt_path
-        chunk_paths = split_text_by_date_chunks(chunk_target, split_chars)
+        chunk_paths = split_text_by_date_chunks(chunk_target, int(split_chars))
 
     json_path.write_text(
         json.dumps(

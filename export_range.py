@@ -159,6 +159,9 @@ def extract_watermark_from_row(
     export_mode: str,
     export_dir_name: str | None = None,
     *,
+    message_count: int | None = None,
+    is_group: bool | None = None,
+    output_dir_name: str | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Build a serializable incremental watermark record from the newest exported row."""
@@ -166,7 +169,7 @@ def extract_watermark_from_row(
     server_id = row.get("server_id")
     time_text = str(row.get("time") or _format_ts(create_ts))
     stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-    return {
+    record = {
         "chat_name": chat_name,
         "last_sort_seq": sort_seq,
         "last_local_id": local_id,
@@ -177,6 +180,13 @@ def extract_watermark_from_row(
         "last_export_dir": export_dir_name,
         "updated_at": stamp,
     }
+    if message_count is not None:
+        record["message_count"] = int(message_count)
+    if is_group is not None:
+        record["is_group"] = bool(is_group)
+    if output_dir_name:
+        record["output_dir_name"] = str(output_dir_name)
+    return record
 
 
 def _bootstrap_watermark_from_legacy_json(
@@ -398,3 +408,214 @@ def plan_export_scope(
         scope_label="全部记录",
         empty_reason=None,
     )
+
+
+def _peek_parsed_json_header(json_path: Path) -> dict:
+    """Read only the first 4KB of chat_full_parsed.json to extract metadata without loading all messages."""
+    info = {}
+    try:
+        with json_path.open("r", encoding="utf-8-sig", errors="ignore") as f:
+            head = f.read(4096)
+    except OSError:
+        return info
+
+    # Slice before "messages": [ so regex never scans message payloads.
+    msg_idx = head.find('"messages"')
+    if msg_idx > 0:
+        head = head[:msg_idx]
+
+    for key, pat in (
+        ("chat_name", r'"chat_name"\s*:\s*"((?:\\.|[^"])*)"'),
+        ("chat_type", r'"chat_type"\s*:\s*"((?:\\.|[^"])*)"'),
+        ("last_time_text", r'"last_time_text"\s*:\s*"((?:\\.|[^"])*)"'),
+        ("updated_at", r'"updated_at"\s*:\s*"((?:\\.|[^"])*)"'),
+    ):
+        m = re.search(pat, head)
+        if m:
+            try:
+                info[key] = json.loads(f'"{m.group(1)}"')
+            except Exception:
+                info[key] = m.group(1)
+
+    m_cnt = re.search(r'"message_count"\s*:\s*(\d+)', head)
+    if m_cnt:
+        info["message_count"] = int(m_cnt.group(1))
+    return info
+
+
+def _resolve_chat_artifacts(chat_dir: Path | None) -> dict:
+    if chat_dir is None or not chat_dir.is_dir():
+        return {
+            "chat_dir": None,
+            "txt_path": None,
+            "compact_txt_path": None,
+            "json_path": None,
+            "ai_index_path": None,
+        }
+    txt = chat_dir / "chat_full_for_llm.txt"
+    compact = chat_dir / "chat_full_for_llm_compact.txt"
+    js = chat_dir / "chat_full_parsed.json"
+    ai_idx = chat_dir / "ai_parts" / "00_索引_发给AI先看这个.md"
+    return {
+        "chat_dir": str(chat_dir),
+        "txt_path": str(txt) if txt.is_file() else None,
+        "compact_txt_path": str(compact) if compact.is_file() else None,
+        "json_path": str(js) if js.is_file() else None,
+        "ai_index_path": str(ai_idx) if ai_idx.is_file() else None,
+    }
+
+
+def list_export_history(out_root: Path | str) -> list[dict]:
+    """Summarize all exported chats under out_root using .export_state.json + fast JSON header peek."""
+    root = Path(out_root)
+    if not root.is_dir():
+        return []
+
+    dir_headers: dict[str, tuple[Path, dict]] = {}
+    by_chat_name_dir: dict[str, tuple[Path, dict]] = {}
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        children = []
+
+    for child in children:
+        if not child.is_dir():
+            continue
+        full_json = child / "chat_full_parsed.json"
+        if not full_json.is_file():
+            continue
+        hdr = _peek_parsed_json_header(full_json)
+        dir_headers[child.name] = (child, hdr)
+        cname = str(hdr.get("chat_name") or child.name).strip()
+        if cname:
+            by_chat_name_dir.setdefault(cname.casefold(), (child, hdr))
+
+    state = _read_state_file(root / WATERMARK_FILENAME)
+    chats_map = state.get("chats") or {}
+
+    records: list[dict] = []
+    claimed_dirs: set[str] = set()
+
+    for username, wm in chats_map.items():
+        if not isinstance(wm, dict):
+            continue
+        chat_name = str(wm.get("chat_name") or username).strip()
+        dir_name = str(wm.get("output_dir_name") or "").strip()
+        matched: tuple[Path, dict] | None = None
+        if dir_name and dir_name in dir_headers:
+            matched = dir_headers[dir_name]
+        elif chat_name.casefold() in by_chat_name_dir:
+            matched = by_chat_name_dir[chat_name.casefold()]
+        elif (root / chat_name / "chat_full_parsed.json").is_file():
+            cdir = root / chat_name
+            matched = (cdir, _peek_parsed_json_header(cdir / "chat_full_parsed.json"))
+
+        cdir = matched[0] if matched else ((root / dir_name) if dir_name else (root / chat_name if (root / chat_name).is_dir() else None))
+        hdr = matched[1] if matched else {}
+        if cdir is not None:
+            claimed_dirs.add(cdir.name)
+
+        is_group = wm.get("is_group")
+        if is_group is None:
+            if hdr.get("chat_type"):
+                is_group = hdr["chat_type"] == "group"
+            else:
+                is_group = str(username).endswith("@chatroom")
+
+        msg_count = wm.get("message_count")
+        if msg_count is None:
+            msg_count = hdr.get("message_count")
+
+        last_time_text = str(wm.get("last_time_text") or hdr.get("last_time_text") or "").strip()
+        updated_at = str(wm.get("updated_at") or hdr.get("updated_at") or "").strip()
+        artifacts = _resolve_chat_artifacts(cdir)
+
+        records.append({
+            "chat_name": chat_name,
+            "username": str(username),
+            "is_group": bool(is_group),
+            "message_count": int(msg_count) if msg_count is not None else None,
+            "last_time_text": last_time_text,
+            "updated_at": updated_at,
+            **artifacts,
+        })
+
+    for dir_name, (cdir, hdr) in dir_headers.items():
+        if dir_name in claimed_dirs:
+            continue
+        chat_name = str(hdr.get("chat_name") or dir_name).strip()
+        last_time_text = str(hdr.get("last_time_text") or "").strip()
+        updated_at = str(hdr.get("updated_at") or "").strip()
+        if not updated_at:
+            try:
+                mtime = (cdir / "chat_full_parsed.json").stat().st_mtime
+                updated_at = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except OSError:
+                updated_at = ""
+        artifacts = _resolve_chat_artifacts(cdir)
+        records.append({
+            "chat_name": chat_name,
+            "username": "",
+            "is_group": hdr.get("chat_type") == "group",
+            "message_count": hdr.get("message_count"),
+            "last_time_text": last_time_text,
+            "updated_at": updated_at,
+            **artifacts,
+        })
+
+    records.sort(
+        key=lambda r: (r.get("updated_at") or "", r.get("last_time_text") or ""),
+        reverse=True,
+    )
+    return records
+
+
+def estimate_incremental_window(record: dict | None, today: date | None = None) -> dict:
+    """Return human-readable history summary and estimated incremental date range."""
+    ref_today = today or date.today()
+    today_str = ref_today.isoformat()
+    if not record:
+        return {
+            "has_history": False,
+            "summary_text": "尚未导出过该会话（首次将导出全部记录并建立断点）",
+            "range_short": "全部历史 ～ 今天",
+            "incremental_hint": f"该会话尚无导出记录：首次导出将拉取全部历史（截至今天 {today_str}）并自动记住断点。",
+        }
+
+    count = record.get("message_count")
+    count_str = f"{count:,} 条" if isinstance(count, int) else "若干条"
+    last_time = str(record.get("last_time_text") or "").strip()
+    last_date_str = last_time[:10] if len(last_time) >= 10 else ""
+
+    if not last_date_str:
+        return {
+            "has_history": True,
+            "summary_text": f"已导出 {count_str}",
+            "range_short": f"上次断点 ～ 今天 ({today_str})",
+            "incremental_hint": f"将仅提取上次断点之后至今天（{today_str}）的新增消息，并直接追加到原聊天文件。",
+        }
+
+    try:
+        last_d = date.fromisoformat(last_date_str)
+        delta_days = max(0, (ref_today - last_d).days)
+    except ValueError:
+        delta_days = None
+
+    if delta_days == 0:
+        span_desc = "今天以内的新增"
+        range_short = f"今天 ({today_str}) 断点之后"
+    elif delta_days is not None:
+        span_desc = f"约 {delta_days} 天内新增"
+        range_short = f"{last_date_str} ～ {today_str}（约 {delta_days} 天）"
+    else:
+        span_desc = "新增消息"
+        range_short = f"{last_date_str} ～ {today_str}"
+
+    return {
+        "has_history": True,
+        "summary_text": f"已导出 {count_str}（截至 {last_time}）",
+        "range_short": range_short,
+        "incremental_hint": (
+            f"预计抓取：{last_time} 起 ～ 今天（{today_str}，{span_desc}），直接追加到原聊天文件。"
+        ),
+    }

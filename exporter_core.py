@@ -3240,7 +3240,7 @@ def _export_chat_impl(
         )
 
     chunk_files: list[Path] = []
-    if split_chars and int(split_chars) > 0:
+    if split_chars and int(split_chars) != 0:
         chunk_target = compact_txt_path or txt_path
         chunk_files = split_text_by_date_chunks(chunk_target, int(split_chars))
 
@@ -3251,6 +3251,9 @@ def _export_chat_impl(
             target_name,
             plan.mode,
             None,
+            message_count=len(final_messages),
+            is_group=is_group,
+            output_dir_name=chat_dir.name,
         )
 
     date_range_meta = (
