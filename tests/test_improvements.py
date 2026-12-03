@@ -1,0 +1,358 @@
+# -*- coding: utf-8 -*-
+import importlib.util
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import app_config
+import asr_engine
+import llm_formatter
+
+
+def load_core(media_downloader_mock=None):
+    wechatauto = ModuleType("wechatauto")
+    wechatauto.WeChatDB = Mock(side_effect=AssertionError("Real WeChatDB is forbidden"))
+    wechatauto.MediaDownloader = media_downloader_mock or Mock(
+        side_effect=AssertionError("MediaDownloader is forbidden")
+    )
+
+    zstandard = ModuleType("zstandard")
+    zstandard.ZstdDecompressor = Mock(side_effect=AssertionError("No compressed fixtures"))
+
+    pillow = ModuleType("PIL")
+    pillow.Image = Mock()
+    pillow.ImageStat = Mock()
+
+    with patch.dict(sys.modules, {
+        "wechatauto": wechatauto,
+        "zstandard": zstandard,
+        "PIL": pillow,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "_improvements_exporter_core",
+            ROOT / "exporter_core.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class ReadOnlyMediaAndFileReuseTests(unittest.TestCase):
+    def setUp(self):
+        self.core = load_core()
+
+    def test_video_reexport_over_readonly_file_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid_hex = "0123456789abcdef0123456789abcdef"
+            src = root / "src" / f"{vid_hex}.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"mp4-v1-payload")
+            os.chmod(src, stat.S_IREAD)
+
+            out_dir = root / "out" / "videos"
+            row = {"local_id": 10, "sort_seq": 100, "create_time": 1700000000, "message_content": vid_hex}
+            index = {"by_stem": {vid_hex: [src]}, "count": 1}
+
+            # 1st export copies without leaving destination ReadOnly.
+            media1, reason1 = self.core._write_video_from_row(row, index, out_dir)
+            self.assertIsNone(reason1)
+            out_path = Path(media1["path"])
+            self.assertTrue(out_path.is_file())
+            self.assertTrue(out_path.stat().st_mode & stat.S_IWRITE)
+
+            # Even if destination was manually marked ReadOnly, 2nd export must succeed.
+            os.chmod(out_path, stat.S_IREAD)
+            media2, reason2 = self.core._write_video_from_row(row, index, out_dir)
+            self.assertIsNone(reason2)
+            self.assertEqual(Path(media2["path"]), out_path)
+            self.assertEqual(out_path.read_bytes(), b"mp4-v1-payload")
+
+            # Updated source with different size also overwrites cleanly.
+            os.chmod(src, stat.S_IWRITE)
+            src.write_bytes(b"mp4-v2-different-size-payload")
+            os.chmod(src, stat.S_IREAD)
+            os.chmod(out_path, stat.S_IREAD)
+            media3, reason3 = self.core._write_video_from_row(row, index, out_dir)
+            self.assertIsNone(reason3)
+            self.assertEqual(out_path.read_bytes(), b"mp4-v2-different-size-payload")
+            os.chmod(src, stat.S_IWRITE)
+
+    def test_file_reexport_reuses_identical_file_without_duplicate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "report.pdf"
+            src.write_bytes(b"pdf-content-123")
+            out_dir = root / "files"
+            row = {"local_id": 5, "sort_seq": 50, "create_time": 1700000000}
+            file_index = {"exact": {"report.pdf": [src]}, "loose": {}, "roots": [root]}
+            fake_md = Mock()
+            fake_md._file_name.return_value = None
+
+            m1, r1 = self.core._copy_file_from_row(fake_md, row, "[文件] report.pdf", file_index, out_dir)
+            self.assertIsNone(r1)
+            m2, r2 = self.core._copy_file_from_row(fake_md, row, "[文件] report.pdf", file_index, out_dir)
+            self.assertIsNone(r2)
+            self.assertEqual(m1["path"], m2["path"])
+            self.assertEqual(len(list(out_dir.iterdir())), 1)
+
+            # True collision: same path but different size creates size-disambiguated file.
+            src.write_bytes(b"pdf-content-updated-longer")
+            m3, r3 = self.core._copy_file_from_row(fake_md, row, "[文件] report.pdf", file_index, out_dir)
+            self.assertIsNone(r3)
+            self.assertNotEqual(m1["path"], m3["path"])
+            self.assertEqual(len(list(out_dir.iterdir())), 2)
+
+
+class VoiceDBSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.core = load_core()
+
+    def test_voice_db_session_opens_each_media_db_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            media_db = Path(td) / "media_0.db"
+            conn = sqlite3.connect(media_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (7, 'wxid_friend')")
+            conn.execute(
+                "CREATE TABLE VoiceInfo (chat_name_id INTEGER, svr_id INTEGER, local_id INTEGER, create_time INTEGER, voice_data BLOB)"
+            )
+            for i in range(1, 6):
+                conn.execute(
+                    "INSERT INTO VoiceInfo VALUES (7, ?, ?, ?, ?)",
+                    (1000 + i, i, 1700000000 + i, f"silk-{i}".encode("utf-8")),
+                )
+            conn.commit()
+            conn.close()
+
+            open_calls = []
+
+            class FakeVoiceDB:
+                _db_files = [("media/media_0.db", str(media_db), None)]
+
+                def _open(self, rel):
+                    open_calls.append(rel)
+                    return sqlite3.connect(media_db.as_uri() + "?mode=ro", uri=True)
+
+            db = FakeVoiceDB()
+            with self.core._VoiceDBSession(db) as vs:
+                for i in range(1, 6):
+                    data, err = self.core._voice_data_from_row(
+                        db, "wxid_friend", {"server_id": 1000 + i, "local_id": i}, voice_session=vs
+                    )
+                    self.assertIsNone(err)
+                    self.assertEqual(data, f"silk-{i}".encode("utf-8"))
+            self.assertEqual(len(open_calls), 1)
+
+
+class AsrEngineAndCacheTests(unittest.TestCase):
+    def test_long_audio_splitting_and_stitching(self):
+        import numpy as np
+
+        sr = 16000
+        # 40s audio: loud speech [0-15s], quiet pause [15-16s], loud speech [16-40s].
+        samples = np.ones(40 * sr, dtype=np.float32) * 0.5
+        samples[15 * sr:16 * sr] = 0.001
+        chunks = asr_engine.LocalASRRecognizer._split_long_audio(samples, sr, max_sec=18.0, min_sec=7.0)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(all(len(c) <= int(18.0 * sr) for c in chunks))
+        # First split should land right inside the 15s-16s quiet pause.
+        self.assertGreaterEqual(len(chunks[0]), 15 * sr)
+        self.assertLessEqual(len(chunks[0]), 16 * sr)
+
+    def test_cache_key_isolates_models_and_hotwords(self):
+        sha = "a" * 64
+        k_qwen_plain = asr_engine.make_asr_cache_key(sha, "qwen3_asr", "")
+        k_qwen_hw = asr_engine.make_asr_cache_key(sha, "qwen3_asr", "公会战, 合服")
+        k_qwen_hw_same = asr_engine.make_asr_cache_key(sha, "qwen3_asr", "公会战，合服")
+        k_fr = asr_engine.make_asr_cache_key(sha, "firered_asr2", "公会战")
+
+        self.assertEqual(k_qwen_hw, k_qwen_hw_same)
+        self.assertNotEqual(k_qwen_plain, k_qwen_hw)
+        self.assertNotEqual(k_qwen_plain, k_fr)
+
+        cache = {sha: "旧版错字缓存", k_qwen_hw: "公会战合服"}
+        # Model upgrade must NOT reuse bare legacy sensevoice key.
+        self.assertIsNone(asr_engine.lookup_asr_cache(cache, sha, "qwen3_asr", ""))
+        self.assertIsNone(asr_engine.lookup_asr_cache(cache, sha, "firered_asr2", ""))
+        # SenseVoice without hotwords keeps backward compatibility.
+        self.assertEqual(asr_engine.lookup_asr_cache(cache, sha, "sensevoice", ""), "旧版错字缓存")
+        # Exact hotword match hits.
+        self.assertEqual(asr_engine.lookup_asr_cache(cache, sha, "qwen3_asr", "公会战,合服"), "公会战合服")
+
+    def test_cancel_during_export_raises_and_saves_partial_asr_cache(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            conn = sqlite3.connect(msg_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_client')")
+            import hashlib
+            md5hex = hashlib.md5(b"wxid_client").hexdigest()
+            conn.execute(
+                f'CREATE TABLE "Msg_{md5hex}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            for i in range(1, 4):
+                conn.execute(
+                    f'INSERT INTO "Msg_{md5hex}" VALUES (?, 34, ?, 2, ?, "", NULL, NULL, NULL, ?)',
+                    (i, 100 + i, 1700000000 + i, i * 10),
+                )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "客户A"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            cache_path = root / "asr_cache.json"
+            cancel_ev = threading.Event()
+            calls = []
+
+            def fake_transcribe(_rec, wav_p):
+                calls.append(wav_p.name)
+                if len(calls) == 1:
+                    cancel_ev.set()
+                return f"识别-{len(calls)}", None
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": f"hash_{row['local_id']}",
+                    "previewable": False,
+                }, None, ""
+
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_create_local_asr_recognizer", return_value=object()),
+                patch.object(core, "_load_asr_cache", return_value=(cache_path, {})),
+                patch.object(core, "_transcribe_wav_local", side_effect=fake_transcribe),
+            ):
+                with self.assertRaises(core.ExportCancelledError):
+                    core._export_chat_impl(
+                        out_root=root / "exports",
+                        db=FakeDB(),
+                        contact={"username": "wxid_client", "name": "客户A"},
+                        export_voices=True,
+                        transcribe_voices=True,
+                        asr_model="qwen3_asr",
+                        cancel_event=cancel_ev,
+                    )
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(cache_path.is_file())
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("qwen3_asr:hash_1"), "识别-1")
+
+
+class LlmFormatterAndConfigTests(unittest.TestCase):
+    def test_compact_txt_inlines_voice_and_merges_short_bursts(self):
+        msgs = [
+            {"time": "2026-12-01 10:00:00", "sender": "我", "type": "文本", "type_code": 1, "content": "第一句"},
+            {"time": "2026-12-01 10:00:30", "sender": "我", "type": "文本", "type_code": 1, "content": "第二句"},
+            {"time": "2026-12-01 10:05:00", "sender": "我", "type": "文本", "type_code": 1, "content": "隔了五分钟"},
+            {
+                "time": "2026-12-01 10:06:00",
+                "sender": "布老师",
+                "type": "语音",
+                "type_code": 34,
+                "content": "[语音]",
+                "transcript": "公会战需要五个五级帮派",
+                "media": {"kind": "voice", "available": True, "path": "media/voices/1.wav"},
+            },
+        ]
+        txt = llm_formatter.render_llm_compact_text(msgs, is_group=False, target_name="布老师")
+        self.assertIn("10:00:00 | 我：第一句\n第二句", txt)
+        self.assertIn("10:05:00 | 我：隔了五分钟", txt)
+        self.assertIn("10:06:00 | 布老师：[语音] 公会战需要五个五级帮派", txt)
+        self.assertNotIn("media/voices/1.wav", txt)
+
+    def test_split_chunks_and_merge_full_plus_delta(self):
+        with tempfile.TemporaryDirectory() as td:
+            chat_dir = Path(td) / "布老师"
+            delta_dir = chat_dir / "delta_20261202_100000"
+            (chat_dir / "media" / "voices").mkdir(parents=True)
+            (delta_dir / "media" / "voices").mkdir(parents=True)
+
+            (chat_dir / "chat_full_parsed.json").write_text(
+                json.dumps({
+                    "chat_type": "private",
+                    "chat_name": "布老师",
+                    "messages": [
+                        {"local_id": 1, "sort_seq": 100, "server_id": 1, "source_db": "m0", "time": "2026-12-01 09:00:00", "sender": "我", "type": "文本", "type_code": 1, "content": "早上好" * 300},
+                        {"local_id": 2, "sort_seq": 200, "server_id": 2, "source_db": "m0", "time": "2026-12-01 10:00:00", "sender": "布老师", "type": "文本", "type_code": 1, "content": "好的" * 300},
+                    ],
+                }),
+                encoding="utf-8-sig",
+            )
+            (delta_dir / "chat_delta_parsed.json").write_text(
+                json.dumps({
+                    "chat_type": "private",
+                    "chat_name": "布老师",
+                    "messages": [
+                        # Duplicate sort_seq=200 should deduplicate cleanly
+                        {"local_id": 2, "sort_seq": 200, "server_id": 2, "source_db": "m0", "time": "2026-12-01 10:00:00", "sender": "布老师", "type": "文本", "type_code": 1, "content": "好的" * 300},
+                        {"local_id": 3, "sort_seq": 300, "server_id": 3, "source_db": "m0", "time": "2026-12-02 11:00:00", "sender": "我", "type": "语音", "type_code": 34, "content": "[语音]", "transcript": "收到" * 300, "media": {"kind": "voice", "available": True, "path": "media/voices/3.wav"}},
+                    ],
+                }),
+                encoding="utf-8-sig",
+            )
+
+            res = llm_formatter.merge_chat_exports(chat_dir, llm_compact=True, split_chars=1200)
+            self.assertEqual(res["message_count"], 3)
+            self.assertTrue(Path(res["compact_txt"]).is_file())
+            self.assertGreaterEqual(len(res["chunk_files"]), 2)
+            merged_json = json.loads(Path(res["json"]).read_text(encoding="utf-8-sig"))
+            self.assertEqual(
+                merged_json["messages"][-1]["media"]["path"],
+                "delta_20261202_100000/media/voices/3.wav",
+            )
+
+    def test_app_config_roundtrip_and_corrupt_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "settings.json"
+            self.assertEqual(app_config.load_settings(cfg_path)["asr_model"], "")
+            app_config.save_settings({"asr_model": "qwen3_asr", "split_chars": 50000, "llm_compact": True}, cfg_path)
+            loaded = app_config.load_settings(cfg_path)
+            self.assertEqual(loaded["asr_model"], "qwen3_asr")
+            self.assertEqual(loaded["split_chars"], 50000)
+            self.assertTrue(loaded["llm_compact"])
+            cfg_path.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(app_config.load_settings(cfg_path)["split_chars"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,14 +12,19 @@ from tkinter import filedialog, messagebox, ttk
 
 import psutil
 
+from app_config import load_settings, save_settings
+from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL, normalize_model_id
 from exporter_core import (
+    ExportCancelledError,
     clear_current_sensitive_cache,
     clear_sensitive_cache,
     export_all_chats,
     export_chat,
     install_local_asr_model,
     install_rust_silk,
+    list_available_chats,
     local_asr_status,
+    merge_chat_exports_dir,
     rust_silk_status,
 )
 from preview import open_chat_preview
@@ -28,6 +33,13 @@ from wechat_data_dirs import choose_wechat_data_dir
 
 APP_TITLE = "微信聊天导出给大模型"
 WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe"}
+
+SPLIT_CHAR_CHOICES = [
+    ("不切分", 0),
+    ("5万字", 50000),
+    ("10万字", 100000),
+    ("20万字", 200000),
+]
 
 # 与 EXE 文件图标使用同一套图形。
 WINDOW_ICON_PNG_BASE64 = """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"""
@@ -52,12 +64,110 @@ def is_wechat_running() -> bool:
     return False
 
 
+class _ChatPickerDialog(tk.Toplevel):
+    """Searchable modal dialog for choosing a reliable local private/group chat."""
+
+    def __init__(self, parent, chats: list[dict]):
+        super().__init__(parent)
+        self.title("选择微信会话")
+        self.geometry("680x480")
+        self.minsize(540, 380)
+        self.transient(parent)
+        self.grab_set()
+
+        self.all_chats = chats
+        self.filtered_chats = list(chats)
+        self.selected = None
+
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        search_row = ttk.Frame(self, padding=(12, 12, 12, 6))
+        search_row.grid(row=0, column=0, sticky="ew")
+        search_row.grid_columnconfigure(1, weight=1)
+        ttk.Label(search_row, text="搜索：").grid(row=0, column=0, sticky="w")
+        self.query_var = tk.StringVar()
+        self.query_var.trace_add("write", lambda *_: self._refresh_filter())
+        search_entry = ttk.Entry(search_row, textvariable=self.query_var)
+        search_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        body = ttk.Frame(self, padding=(12, 0, 12, 8))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+
+        cols = ("name", "kind", "last_time", "username")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("name", text="会话名称")
+        self.tree.heading("kind", text="类型")
+        self.tree.heading("last_time", text="最近消息")
+        self.tree.heading("username", text="微信 ID")
+        self.tree.column("name", width=230, anchor="w")
+        self.tree.column("kind", width=70, anchor="center")
+        self.tree.column("last_time", width=155, anchor="center")
+        self.tree.column("username", width=180, anchor="w")
+
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<Double-1>", lambda _e: self._confirm())
+
+        btns = ttk.Frame(self, padding=(12, 4, 12, 12))
+        btns.grid(row=2, column=0, sticky="ew")
+        btns.grid_columnconfigure(0, weight=1)
+        self.count_lbl = ttk.Label(btns, text="", foreground="#6b7280")
+        self.count_lbl.grid(row=0, column=0, sticky="w")
+        ttk.Button(btns, text="取消", command=self.destroy).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(btns, text="确定", command=self._confirm).grid(row=0, column=2)
+
+        self._refresh_filter()
+        search_entry.focus_set()
+
+    def _refresh_filter(self):
+        q = self.query_var.get().strip().casefold()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        if q:
+            self.filtered_chats = [
+                c for c in self.all_chats
+                if q in str(c.get("name") or "").casefold()
+                or q in str(c.get("username") or "").casefold()
+            ]
+        else:
+            self.filtered_chats = list(self.all_chats)
+
+        for idx, c in enumerate(self.filtered_chats):
+            kind = "群聊" if c.get("is_group") else "私聊"
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    c.get("name") or c.get("username"),
+                    kind,
+                    c.get("last_time_text") or "—",
+                    c.get("username") or "",
+                ),
+            )
+        self.count_lbl.configure(text=f"共 {len(self.filtered_chats)}/{len(self.all_chats)} 个会话")
+
+    def _confirm(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.filtered_chats):
+            self.selected = self.filtered_chats[idx]
+            self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("920x820")
-        self.minsize(820, 720)
+        self.geometry("960x880")
+        self.minsize(860, 760)
 
         try:
             icon_bytes = base64.b64decode(WINDOW_ICON_PNG_BASE64)
@@ -70,6 +180,10 @@ class App(tk.Tk):
         self.last_output = None
         self.last_result = None
         self.pending_all = False
+        self.selected_contact = None
+        self._suppress_name_reset = False
+        self.cancel_event = None
+        self._settings = load_settings()
 
         pad = ttk.Frame(self, padding=18)
         pad.grid(row=0, column=0, sticky="nsew")
@@ -77,7 +191,7 @@ class App(tk.Tk):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
         pad.grid_columnconfigure(0, weight=1)
-        pad.grid_rowconfigure(11, weight=1)
+        pad.grid_rowconfigure(13, weight=1)
 
         ttk.Label(
             pad,
@@ -94,35 +208,44 @@ class App(tk.Tk):
 
         ttk.Label(
             pad,
-            text="支持私聊与群聊。输入准确备注名、昵称或群名；程序会自动识别。",
-        ).grid(row=2, column=0, sticky="w", pady=(2, 16))
+            text="支持私聊与群聊。可手动输入备注/昵称/群名，或点击“选择会话…”精确挑选。",
+        ).grid(row=2, column=0, sticky="w", pady=(2, 12))
 
         row = ttk.Frame(pad)
         row.grid(row=3, column=0, sticky="ew")
         row.grid_columnconfigure(1, weight=1)
 
         ttk.Label(row, text="好友 / 群聊：").grid(row=0, column=0, sticky="w")
-        self.name_var = tk.StringVar()
+        self.name_var = tk.StringVar(value=self._settings.get("last_chat_name") or "")
+        self.name_var.trace_add("write", self._on_name_edited)
         self.entry = ttk.Entry(row, textvariable=self.name_var)
-        self.entry.grid(row=0, column=1, sticky="ew", padx=(8, 8))
+        self.entry.grid(row=0, column=1, sticky="ew", padx=(8, 6))
         self.entry.bind("<Return>", lambda e: self.start_export())
 
+        self.pick_chat_btn = ttk.Button(
+            row,
+            text="选择会话…",
+            command=self.open_chat_picker,
+        )
+        self.pick_chat_btn.grid(row=0, column=2, padx=(0, 6))
+
         self.export_btn = ttk.Button(row, text="开始导出", command=self.start_export)
-        self.export_btn.grid(row=0, column=2)
+        self.export_btn.grid(row=0, column=3)
 
         self.export_all_btn = ttk.Button(
             row,
             text="导出全部聊天",
             command=self.start_export_all,
         )
-        self.export_all_btn.grid(row=0, column=3, padx=(8, 0))
+        self.export_all_btn.grid(row=0, column=4, padx=(6, 0))
 
         outrow = ttk.Frame(pad)
-        outrow.grid(row=4, column=0, sticky="ew", pady=(12, 8))
+        outrow.grid(row=4, column=0, sticky="ew", pady=(10, 8))
         outrow.grid_columnconfigure(1, weight=1)
 
         ttk.Label(outrow, text="输出目录：").grid(row=0, column=0, sticky="w")
-        self.out_var = tk.StringVar(value=str(app_dir() / "exports"))
+        default_out = self._settings.get("out_dir") or str(app_dir() / "exports")
+        self.out_var = tk.StringVar(value=default_out)
         ttk.Entry(outrow, textvariable=self.out_var).grid(
             row=0, column=1, sticky="ew", padx=(8, 8)
         )
@@ -133,7 +256,7 @@ class App(tk.Tk):
         dbrow.grid_columnconfigure(1, weight=1)
 
         ttk.Label(dbrow, text="微信数据目录：").grid(row=0, column=0, sticky="w")
-        self.db_dir_var = tk.StringVar()
+        self.db_dir_var = tk.StringVar(value=self._settings.get("db_dir") or "")
         ttk.Entry(dbrow, textvariable=self.db_dir_var).grid(
             row=0, column=1, sticky="ew", padx=(8, 8)
         )
@@ -153,11 +276,11 @@ class App(tk.Tk):
         media_row.grid(row=7, column=0, sticky="ew", pady=(2, 2))
         ttk.Label(media_row, text="附带导出：").pack(side="left")
 
-        self.images_var = tk.BooleanVar(value=True)
-        self.files_var = tk.BooleanVar(value=True)
-        self.voices_var = tk.BooleanVar(value=False)
-        self.videos_var = tk.BooleanVar(value=False)
-        self.transcribe_var = tk.BooleanVar(value=False)
+        self.images_var = tk.BooleanVar(value=bool(self._settings.get("images", True)))
+        self.files_var = tk.BooleanVar(value=bool(self._settings.get("files", True)))
+        self.voices_var = tk.BooleanVar(value=bool(self._settings.get("voices", False)))
+        self.videos_var = tk.BooleanVar(value=bool(self._settings.get("videos", False)))
+        self.transcribe_var = tk.BooleanVar(value=bool(self._settings.get("transcribe", False)))
 
         ttk.Checkbutton(
             media_row, text="图片", variable=self.images_var
@@ -178,24 +301,94 @@ class App(tk.Tk):
             command=self.on_transcribe_toggle,
         ).pack(side="left", padx=(0, 8))
 
+        asr_row = ttk.Frame(pad)
+        asr_row.grid(row=8, column=0, sticky="ew", pady=(6, 2))
+        asr_row.grid_columnconfigure(3, weight=1)
+        ttk.Label(asr_row, text="识别模型：").grid(row=0, column=0, sticky="w")
+        self._asr_id_by_label = {
+            spec["display_name"]: mid for mid, spec in ASR_MODELS.items()
+        }
+        saved_mid = normalize_model_id(self._settings.get("asr_model") or DEFAULT_ASR_MODEL)
+        self.asr_model_label_var = tk.StringVar(value=ASR_MODELS[saved_mid]["display_name"])
+        self.asr_combo = ttk.Combobox(
+            asr_row,
+            textvariable=self.asr_model_label_var,
+            values=[spec["display_name"] for spec in ASR_MODELS.values()],
+            state="readonly",
+            width=30,
+        )
+        self.asr_combo.grid(row=0, column=1, padx=(6, 10), sticky="w")
+        self.asr_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_asr_controls())
+
+        ttk.Label(asr_row, text="热词：").grid(row=0, column=2, sticky="w")
+        self.hotwords_var = tk.StringVar(value=self._settings.get("asr_hotwords") or "")
+        self.hotwords_entry = ttk.Entry(asr_row, textvariable=self.hotwords_var)
+        self.hotwords_entry.grid(row=0, column=3, padx=(4, 10), sticky="ew")
+
+        self.retranscribe_var = tk.BooleanVar(value=bool(self._settings.get("retranscribe", False)))
+        ttk.Checkbutton(
+            asr_row,
+            text="强制重转",
+            variable=self.retranscribe_var,
+        ).grid(row=0, column=4, sticky="w")
+
+        llm_row = ttk.Frame(pad)
+        llm_row.grid(row=9, column=0, sticky="ew", pady=(4, 2))
+        ttk.Label(llm_row, text="LLM 优化：").pack(side="left")
+        self.llm_compact_var = tk.BooleanVar(value=bool(self._settings.get("llm_compact", False)))
+        ttk.Checkbutton(
+            llm_row,
+            text="同时生成精简版 TXT（语音内联、合并短消息）",
+            variable=self.llm_compact_var,
+        ).pack(side="left", padx=(6, 14))
+
+        ttk.Label(llm_row, text="按字数切分：").pack(side="left")
+        self._split_by_label = {label: val for label, val in SPLIT_CHAR_CHOICES}
+        saved_split = int(self._settings.get("split_chars") or 0)
+        init_split_label = next(
+            (label for label, val in SPLIT_CHAR_CHOICES if val == saved_split),
+            "不切分",
+        )
+        self.split_label_var = tk.StringVar(value=init_split_label)
+        self.split_combo = ttk.Combobox(
+            llm_row,
+            textvariable=self.split_label_var,
+            values=[label for label, _ in SPLIT_CHAR_CHOICES],
+            state="readonly",
+            width=10,
+        )
+        self.split_combo.pack(side="left", padx=(4, 0))
+
         ttk.Label(
             pad,
-            text="仅导出本机仍有缓存的附件；“语音转文字（本地）”默认关闭，勾选后会自动同时导出语音。",
-        ).grid(row=8, column=0, sticky="w", pady=(2, 4))
+            text="仅导出本机仍有缓存的附件；热词仅 Qwen3-ASR 支持（逗号分隔，如：公会战,合服,开新服）。",
+            foreground="#6b7280",
+        ).grid(row=10, column=0, sticky="w", pady=(2, 2))
 
-        ttk.Separator(pad).grid(row=9, column=0, sticky="ew", pady=10)
+        ttk.Separator(pad).grid(row=11, column=0, sticky="ew", pady=8)
+
+        self.progress_bar = ttk.Progressbar(pad, mode="determinate", maximum=100)
+        self.progress_bar.grid(row=12, column=0, sticky="ew", pady=(0, 6))
 
         self.status = tk.Text(
             pad,
-            height=10,
+            height=9,
             wrap="word",
             state="disabled",
         )
-        self.status.grid(row=11, column=0, sticky="nsew")
+        self.status.grid(row=13, column=0, sticky="nsew")
 
         bottom = ttk.Frame(pad)
-        bottom.grid(row=12, column=0, sticky="ew", pady=(10, 0))
+        bottom.grid(row=14, column=0, sticky="ew", pady=(10, 0))
         bottom.grid_columnconfigure(0, weight=1)
+
+        self.cancel_btn = ttk.Button(
+            bottom,
+            text="取消导出",
+            command=self.cancel_export,
+            state="disabled",
+        )
+        self.cancel_btn.grid(row=0, column=1, sticky="e", padx=(0, 8))
 
         self.clear_cache_btn = ttk.Button(
             bottom,
@@ -203,8 +396,15 @@ class App(tk.Tk):
             command=self.clear_sensitive_cache_ui,
         )
         self.clear_cache_btn.grid(
-            row=0, column=1, sticky="e", padx=(0, 8)
+            row=0, column=2, sticky="e", padx=(0, 8)
         )
+
+        self.merge_btn = ttk.Button(
+            bottom,
+            text="合并历史与增量",
+            command=self.merge_existing_chat,
+        )
+        self.merge_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
 
         self.existing_preview_btn = ttk.Button(
             bottom,
@@ -212,7 +412,7 @@ class App(tk.Tk):
             command=self.open_existing_preview,
         )
         self.existing_preview_btn.grid(
-            row=0, column=2, sticky="e", padx=(0, 8)
+            row=0, column=4, sticky="e", padx=(0, 8)
         )
         self.preview_btn = ttk.Button(
             bottom,
@@ -220,7 +420,7 @@ class App(tk.Tk):
             command=self.open_preview,
             state="disabled",
         )
-        self.preview_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
+        self.preview_btn.grid(row=0, column=5, sticky="e", padx=(0, 8))
 
         self.open_btn = ttk.Button(
             bottom,
@@ -228,7 +428,7 @@ class App(tk.Tk):
             command=self.open_output,
             state="disabled",
         )
-        self.open_btn.grid(row=0, column=4, sticky="e")
+        self.open_btn.grid(row=0, column=6, sticky="e")
 
         # 启动时只自动清理本项目自己的失效残留。
         # 不自动碰旧版共享的 %TEMP%\wechatauto_db。
@@ -245,12 +445,117 @@ class App(tk.Tk):
                 "可在确认没有导出任务运行后使用‘清除敏感缓存’重试。"
             )
 
+        self._sync_asr_controls()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.entry.focus_set()
         self.after(100, self.poll_queue)
+
+    def _selected_asr_model_id(self) -> str:
+        label = self.asr_model_label_var.get()
+        return self._asr_id_by_label.get(label, DEFAULT_ASR_MODEL)
+
+    def _selected_split_chars(self) -> int:
+        return int(self._split_by_label.get(self.split_label_var.get(), 0))
+
+    def _sync_asr_controls(self):
+        mid = self._selected_asr_model_id()
+        supports_hw = ASR_MODELS[mid]["supports_hotwords"]
+        self.hotwords_entry.configure(state="normal" if supports_hw else "disabled")
+
+    def _on_name_edited(self, *_args):
+        if not self._suppress_name_reset:
+            self.selected_contact = None
+
+    def _save_current_settings(self):
+        try:
+            save_settings({
+                "out_dir": self.out_var.get().strip(),
+                "db_dir": self.db_dir_var.get().strip(),
+                "last_chat_name": self.name_var.get().strip(),
+                "images": self.images_var.get(),
+                "files": self.files_var.get(),
+                "voices": self.voices_var.get(),
+                "videos": self.videos_var.get(),
+                "transcribe": self.transcribe_var.get(),
+                "asr_model": self._selected_asr_model_id(),
+                "asr_hotwords": self.hotwords_var.get().strip(),
+                "retranscribe": self.retranscribe_var.get(),
+                "llm_compact": self.llm_compact_var.get(),
+                "split_chars": self._selected_split_chars(),
+            })
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._save_current_settings()
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        self.destroy()
 
     def on_transcribe_toggle(self):
         if self.transcribe_var.get():
             self.voices_var.set(True)
+
+    def open_chat_picker(self):
+        if not is_wechat_running():
+            self._warn_wechat_not_running()
+            return
+        self.pick_chat_btn.configure(state="disabled")
+        self.log("正在加载本机可导出的微信会话列表…")
+        db_dir = self.db_dir_var.get().strip() or None
+        threading.Thread(
+            target=self._load_chats_worker,
+            args=(db_dir,),
+            daemon=True,
+        ).start()
+
+    def _load_chats_worker(self, db_dir):
+        try:
+            chats = list_available_chats(
+                db_dir=db_dir,
+                progress=lambda m: self.q.put(("log", m)),
+            )
+            self.q.put(("chats_loaded", chats))
+        except Exception as exc:
+            self.q.put(("chats_error", f"{type(exc).__name__}: {exc}"))
+
+    def cancel_export(self):
+        if self.cancel_event is not None and not self.cancel_event.is_set():
+            self.cancel_event.set()
+            self.cancel_btn.configure(state="disabled")
+            self.log("正在取消导出，等待当前步骤安全收尾…")
+
+    def merge_existing_chat(self):
+        initial_dir = Path(self.out_var.get().strip() or str(app_dir() / "exports"))
+        if not initial_dir.is_dir():
+            initial_dir = app_dir()
+        folder = filedialog.askdirectory(
+            parent=self,
+            title="选择包含全量与 delta_* 增量的聊天目录",
+            initialdir=str(initial_dir),
+        )
+        if not folder:
+            return
+        try:
+            res = merge_chat_exports_dir(
+                folder,
+                llm_compact=True,
+                split_chars=self._selected_split_chars(),
+            )
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"合并失败：\n\n{exc}")
+            return
+        self.last_output = res["output_dir"]
+        self.open_btn.configure(state="normal")
+        self.log(f"合并完成：{res['source_count']} 个批次 -> {res['message_count']} 条消息")
+        messagebox.showinfo(
+            APP_TITLE,
+            f"合并完成。\n\n"
+            f"会话：{res['chat_name']}\n"
+            f"来源批次：{res['source_count']}\n"
+            f"去重后消息数：{res['message_count']}\n\n"
+            f"已生成 chat_merged_for_llm.* 与精简版。",
+        )
 
     def clear_sensitive_cache_ui(self):
         confirmed = messagebox.askyesno(
@@ -359,7 +664,9 @@ class App(tk.Tk):
                     return False
 
         if transcribe_voices:
-            ok, reason = local_asr_status()
+            asr_model = self._selected_asr_model_id()
+            spec = ASR_MODELS[asr_model]
+            ok, reason = local_asr_status(asr_model)
             if not ok:
                 if reason.startswith("本地语音识别运行库不可用"):
                     messagebox.showerror(
@@ -373,36 +680,48 @@ class App(tk.Tk):
 
                 install_now = messagebox.askyesno(
                     APP_TITLE,
-                    "本地语音识别模型还没有安装。\n\n"
-                    "需要从 sherpa-onnx 官方 GitHub Release 下载约 230 MB 的 "
-                    "SenseVoice Small Int8 模型。\n"
+                    f"本地语音识别模型「{spec['short_name']}」还没有安装。\n\n"
+                    f"需要从 sherpa-onnx 官方 GitHub Release 下载 {spec['size_hint']} 的模型。\n"
                     "模型只下载一次，之后识别在本机完成，不上传聊天语音。\n\n"
                     "现在下载并安装吗？",
                 )
                 if install_now:
                     self._set_export_buttons("disabled")
                     self.log("")
-                    self.log("开始安装本地语音识别模型…")
+                    self.log(f"开始安装 {spec['short_name']} 本地语音识别模型…")
                     threading.Thread(
                         target=self.install_asr_worker,
+                        args=(asr_model,),
                         daemon=True,
                     ).start()
                 return False
         return True
 
     def _begin_export(self):
+        self._save_current_settings()
+        self.cancel_event = threading.Event()
         self._set_export_buttons("disabled")
+        self.pick_chat_btn.configure(state="disabled")
         self.clear_cache_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
         self.open_btn.configure(state="disabled")
         self.preview_btn.configure(state="disabled")
+        self.progress_bar.configure(value=0)
         self.last_output = None
         self.last_result = None
         self.log("")
 
+    def _end_export_ui(self):
+        self.cancel_event = None
+        self._set_export_buttons("normal")
+        self.pick_chat_btn.configure(state="normal")
+        self.clear_cache_btn.configure(state="normal")
+        self.cancel_btn.configure(state="disabled")
+
     def start_export(self):
         name = self.name_var.get().strip()
-        if not name:
-            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名。")
+        if not name and self.selected_contact is None:
+            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名，或点击“选择会话…”。")
             return
 
         scope_error = self.scope_panel.validate()
@@ -423,8 +742,9 @@ class App(tk.Tk):
             return
 
         start_date, end_date, incremental = self.scope_panel.get_options()
+        contact = self.selected_contact
         self._begin_export()
-        self.log(f"开始导出：{name}")
+        self.log(f"开始导出：{name or (contact or {}).get('name', '')}")
 
         thread = threading.Thread(
             target=self.worker,
@@ -440,6 +760,13 @@ class App(tk.Tk):
                 start_date,
                 end_date,
                 incremental,
+                self._selected_asr_model_id(),
+                self.hotwords_var.get().strip(),
+                self.retranscribe_var.get(),
+                self.llm_compact_var.get(),
+                self._selected_split_chars(),
+                self.cancel_event,
+                contact,
             ),
             daemon=True,
         )
@@ -491,15 +818,22 @@ class App(tk.Tk):
                 start_date,
                 end_date,
                 incremental,
+                self._selected_asr_model_id(),
+                self.hotwords_var.get().strip(),
+                self.retranscribe_var.get(),
+                self.llm_compact_var.get(),
+                self._selected_split_chars(),
+                self.cancel_event,
             ),
             daemon=True,
         )
         thread.start()
 
-    def install_asr_worker(self):
+    def install_asr_worker(self, model_id=None):
         try:
             install_local_asr_model(
-                progress=lambda m: self.q.put(("log", m))
+                model_id,
+                progress=lambda m: self.q.put(("log", m)),
             )
             self.q.put(("asr_installed", None))
         except Exception as exc:
@@ -527,6 +861,13 @@ class App(tk.Tk):
         start_date=None,
         end_date=None,
         incremental=False,
+        asr_model=None,
+        asr_hotwords="",
+        retranscribe=False,
+        llm_compact=False,
+        split_chars=0,
+        cancel_event=None,
+        contact=None,
     ):
         try:
             result = export_chat(
@@ -542,8 +883,18 @@ class App(tk.Tk):
                 start_date=start_date,
                 end_date=end_date,
                 incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=lambda p: self.q.put(("pct", p)),
+                contact=contact,
             )
             self.q.put(("done", result))
+        except ExportCancelledError as exc:
+            self.q.put(("cancelled", str(exc)))
         except Exception as e:
             self.q.put(("error", f"{type(e).__name__}: {e}"))
 
@@ -559,6 +910,12 @@ class App(tk.Tk):
         start_date=None,
         end_date=None,
         incremental=False,
+        asr_model=None,
+        asr_hotwords="",
+        retranscribe=False,
+        llm_compact=False,
+        split_chars=0,
+        cancel_event=None,
     ):
         try:
             result = export_all_chats(
@@ -573,8 +930,17 @@ class App(tk.Tk):
                 start_date=start_date,
                 end_date=end_date,
                 incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=lambda p: self.q.put(("pct", p)),
             )
             self.q.put(("all_done", result))
+        except ExportCancelledError as exc:
+            self.q.put(("cancelled", str(exc)))
         except Exception as exc:
             self.q.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -584,13 +950,41 @@ class App(tk.Tk):
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     self.log(payload)
+                elif kind == "pct":
+                    try:
+                        self.progress_bar.configure(value=float(payload))
+                    except Exception:
+                        pass
+                elif kind == "chats_loaded":
+                    self.pick_chat_btn.configure(state="normal")
+                    if not payload:
+                        messagebox.showinfo(APP_TITLE, "没有发现可导出的本地会话。")
+                        continue
+                    dlg = _ChatPickerDialog(self, payload)
+                    self.wait_window(dlg)
+                    if dlg.selected is not None:
+                        self._suppress_name_reset = True
+                        try:
+                            self.name_var.set(dlg.selected.get("name") or dlg.selected["username"])
+                        finally:
+                            self._suppress_name_reset = False
+                        self.selected_contact = dlg.selected
+                        self.log(f"已选择会话：{dlg.selected.get('name')} ({dlg.selected['username']})")
+                elif kind == "chats_error":
+                    self.pick_chat_btn.configure(state="normal")
+                    self.log("加载会话列表失败：" + payload)
+                    messagebox.showerror(APP_TITLE, "加载会话列表失败：\n\n" + payload)
+                elif kind == "cancelled":
+                    self._end_export_ui()
+                    self.progress_bar.configure(value=0)
+                    self.log("已取消导出（已完成识别的语音缓存已保存）。")
+                    messagebox.showinfo(APP_TITLE, "导出已取消，已完成识别的语音缓存已保存。")
                 elif kind == "done":
                     self.last_output = payload["output_dir"]
                     self.last_result = payload
                     self.log(f"输出：{payload['output_dir']}")
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
-                    self.clear_cache_btn.configure(state="normal")
+                    self._end_export_ui()
+                    self.progress_bar.configure(value=100)
                     out_exists = Path(payload["output_dir"]).exists()
                     self.open_btn.configure(state="normal" if out_exists else "disabled")
 
@@ -649,6 +1043,12 @@ class App(tk.Tk):
                         if payload.get("export_mode") not in (None, "full")
                         else ""
                     )
+                    extra_files = []
+                    if payload.get("compact_txt"):
+                        extra_files.append("精简版 TXT")
+                    if payload.get("chunk_files"):
+                        extra_files.append(f"{len(payload['chunk_files'])} 个切片")
+                    extra_note = f"（含 {'、'.join(extra_files)}）" if extra_files else ""
                     show_result(
                         APP_TITLE,
                         f"导出完成。\n\n"
@@ -657,15 +1057,15 @@ class App(tk.Tk):
                         f"会话：{payload['chat_name']}"
                         f"{scope_line}"
                         f"{media_line}\n\n"
-                        "已生成 TXT、Markdown 和 JSON。"
+                        f"已生成 TXT、Markdown 和 JSON{extra_note}。"
                         f"{cleanup_note}",
                     )
                 elif kind == "all_done":
                     self.last_output = payload["output_dir"]
                     self.last_result = None
                     self.log(f"输出：{payload['output_dir']}")
-                    self._set_export_buttons("normal")
-                    self.clear_cache_btn.configure(state="normal")
+                    self._end_export_ui()
+                    self.progress_bar.configure(value=100)
                     self.open_btn.configure(state="normal")
                     self.preview_btn.configure(state="disabled")
 
@@ -705,9 +1105,7 @@ class App(tk.Tk):
                         f"{cleanup_note}",
                     )
                 elif kind == "cache_cleared":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
-                    self.clear_cache_btn.configure(state="normal")
+                    self._end_export_ui()
                     removed = payload.get("removed") or []
                     failed = payload.get("failed") or []
                     if removed:
@@ -735,26 +1133,22 @@ class App(tk.Tk):
                             else "没有发现需要清理的敏感缓存。",
                         )
                 elif kind == "cache_clear_error":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
-                    self.clear_cache_btn.configure(state="normal")
+                    self._end_export_ui()
                     self.log("敏感缓存清理失败：" + payload)
                     messagebox.showerror(
                         APP_TITLE,
                         "敏感缓存清理失败：\n\n" + payload,
                     )
                 elif kind == "asr_installed":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
-                    self.log("本地语音识别模型安装完成。")
-                    messagebox.showinfo(
-                        APP_TITLE,
-                        "本地语音识别模型安装完成。\n\n"
-                        "现在可以重新开始导出。",
+                    self._end_export_ui()
+                    self.log("本地语音识别模型安装完成，继续导出。")
+                    resume = (
+                        self.start_export_all if self.pending_all
+                        else self.start_export
                     )
+                    self.after(0, resume)
                 elif kind == "rust_silk_installed":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
+                    self._end_export_ui()
                     self.log("rust-silk 安装完成，继续导出。")
                     resume = (
                         self.start_export_all if self.pending_all
@@ -762,25 +1156,21 @@ class App(tk.Tk):
                     )
                     self.after(0, resume)
                 elif kind == "rust_silk_error":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
+                    self._end_export_ui()
                     self.log("rust-silk 安装失败：" + payload)
                     messagebox.showerror(
                         APP_TITLE,
                         "rust-silk 安装失败：\n\n" + payload,
                     )
                 elif kind == "asr_error":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
+                    self._end_export_ui()
                     self.log("本地语音识别模型安装失败：" + payload)
                     messagebox.showerror(
                         APP_TITLE,
                         "本地语音识别模型安装失败：\n\n" + payload,
                     )
                 elif kind == "error":
-                    self.export_btn.configure(state="normal")
-                    self.export_all_btn.configure(state="normal")
-                    self.clear_cache_btn.configure(state="normal")
+                    self._end_export_ui()
                     self.log("导出失败：" + payload)
                     messagebox.showerror(
                         APP_TITLE,
@@ -815,6 +1205,7 @@ class App(tk.Tk):
 
         json_path = None
         for candidate in (
+            "chat_merged_parsed.json",
             "chat_full_parsed.json",
             "chat_delta_parsed.json",
             "chat_range_parsed.json",
@@ -826,7 +1217,7 @@ class App(tk.Tk):
         if json_path is None:
             messagebox.showwarning(
                 APP_TITLE,
-                "这个文件夹里没有找到可预览的导出 JSON 文件（chat_full_parsed.json / chat_delta_parsed.json / chat_range_parsed.json）。\n\n"
+                "这个文件夹里没有找到可预览的导出 JSON 文件（chat_merged_parsed.json / chat_full_parsed.json / chat_delta_parsed.json / chat_range_parsed.json）。\n\n"
                 "请选择一个具体的聊天导出文件夹。",
             )
             return

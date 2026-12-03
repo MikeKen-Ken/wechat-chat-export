@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import html
 import io
@@ -8,10 +9,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import subprocess
 import sys
-import tarfile
 import threading
 import unicodedata
 import urllib.request
@@ -27,14 +28,21 @@ import zstandard as zstd
 from wechatauto import MediaDownloader, WeChatDB
 from PIL import Image, ImageStat
 
+import asr_engine
 from export_range import (
     extract_watermark_from_row,
+    load_watermark,
     parse_date_range,
     plan_export_scope,
     save_watermark,
 )
+from llm_formatter import (
+    merge_chat_exports,
+    split_text_by_date_chunks,
+    write_llm_compact_txt,
+)
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 RUST_SILK_URL = (
@@ -71,6 +79,47 @@ _SENSITIVE_SANDBOX_LOCK = threading.RLock()
 
 class EmptyConversationError(ValueError):
     """A resolved conversation exists, but no local message rows were found."""
+
+
+class ExportCancelledError(RuntimeError):
+    """Raised when the user cancels an active export job."""
+
+
+def _ensure_writable(path: Path):
+    """Clear Windows ReadOnly attribute if set so subsequent re-exports can overwrite safely."""
+    try:
+        if path.exists():
+            mode = path.stat().st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _safe_copy_media_file(src: Path, dst: Path) -> bool:
+    """Copy src to dst without propagating ReadOnly attributes; reuse when size matches.
+
+    Returns True if an existing identical-size destination file was reused.
+    """
+    src_size = src.stat().st_size
+    if dst.exists():
+        try:
+            if dst.stat().st_size == src_size:
+                _ensure_writable(dst)
+                return True
+        except OSError:
+            pass
+        _ensure_writable(dst)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    _ensure_writable(dst)
+    try:
+        st = src.stat()
+        os.utime(dst, (st.st_atime, st.st_mtime))
+    except OSError:
+        pass
+    return False
 
 
 def sensitive_cache_locations() -> dict[str, str]:
@@ -747,7 +796,36 @@ def _json_message_id(value):
     return value
 
 
-def load_rows(db: WeChatDB, username: str):
+def count_rows(db: WeChatDB, username: str) -> int:
+    """Count total local message rows across all message_*.db shards."""
+    md5hex = hashlib.md5(username.encode("utf-8")).hexdigest()
+    table = "Msg_" + md5hex
+    total = 0
+    for rel in db._message_dbs():
+        conn = db._open(rel)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                continue
+            row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            if row and row[0]:
+                total += int(row[0])
+        finally:
+            conn.close()
+    return total
+
+
+def load_rows(
+    db: WeChatDB,
+    username: str,
+    *,
+    min_sort_seq: int | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+):
     """跨全部 message_*.db 读取，保留来源库，避免只命中第一个分片。"""
     md5hex = hashlib.md5(username.encode("utf-8")).hexdigest()
     table = "Msg_" + md5hex
@@ -771,9 +849,41 @@ def load_rows(db: WeChatDB, username: str):
             ]
             select_cols = [c for c in wanted if c in cols]
             sender_index, map_status = _sender_map(conn)
-            cur = conn.execute(
-                "SELECT " + ", ".join(select_cols) + f" FROM {table}"
-            )
+
+            where_clauses = []
+            params = []
+            if min_sort_seq is not None and min_sort_seq > 0 and "sort_seq" in cols:
+                where_clauses.append("sort_seq >= ?")
+                params.append(int(min_sort_seq))
+            if (start_ts is not None or end_ts is not None) and "create_time" in cols:
+                # 兼容秒级与毫秒级 create_time
+                sec_parts = []
+                ms_parts = []
+                if start_ts is not None:
+                    sec_parts.append("create_time >= ?")
+                    ms_parts.append("create_time >= ?")
+                if end_ts is not None:
+                    sec_parts.append("create_time <= ?")
+                    ms_parts.append("create_time <= ?")
+                sec_sql = " AND ".join(sec_parts)
+                ms_sql = " AND ".join(ms_parts)
+                where_clauses.append(
+                    f"(({sec_sql} AND create_time < 10000000000) OR ({ms_sql}))"
+                )
+                if start_ts is not None:
+                    params.append(int(start_ts))
+                if end_ts is not None:
+                    params.append(int(end_ts))
+                if start_ts is not None:
+                    params.append(int(start_ts) * 1000)
+                if end_ts is not None:
+                    params.append(int(end_ts) * 1000 + 999)
+
+            sql = "SELECT " + ", ".join(select_cols) + f" FROM {table}"
+            if where_clauses:
+                sql += " WHERE " + " AND ".join(where_clauses)
+
+            cur = conn.execute(sql, params)
             names = [d[0] for d in cur.description]
             for raw in cur.fetchall():
                 item = dict(zip(names, raw))
@@ -1110,23 +1220,50 @@ def _markdown_href(rel_path: str) -> str:
 
 
 def _ensure_cfg_dword(db: WeChatDB):
-    """keys.json 命中时上游不会再提取 cfgDword；媒体导出时主动补取一次。"""
+    """keys.json 命中时上游不会再提取 cfgDword / image_digest；媒体导出时主动补取一次。"""
     current = getattr(db, "cfg_dword", None)
-    if current:
+    digest = getattr(db, "image_digest", None)
+    if current and digest:
         return current, None
     try:
-        auto = db.extract_master_key()
+        if not digest:
+            try:
+                from wechatauto.db import extract_image_key_seed
+                find_pids = getattr(db, "_find_weixin_pids", None)
+                pids = find_pids() if callable(find_pids) else []
+                for pid in pids:
+                    seed = extract_image_key_seed(pid)
+                    if seed:
+                        s_cfg, s_dig = seed
+                        if s_cfg and not getattr(db, "cfg_dword", None):
+                            db.cfg_dword = s_cfg
+                        if s_dig and not getattr(db, "image_digest", None):
+                            db.image_digest = s_dig
+                        if getattr(db, "cfg_dword", None) or getattr(db, "image_digest", None):
+                            break
+            except Exception:
+                pass
+        if getattr(db, "cfg_dword", None) and getattr(db, "image_digest", None):
+            return db.cfg_dword, None
+
+        if not getattr(db, "cfg_dword", None):
+            auto = db.extract_master_key()
+            if auto:
+                master, cfg_dword, _wxid = auto
+                if master:
+                    db.master_key = master
+                if cfg_dword:
+                    db.cfg_dword = cfg_dword
+                    return cfg_dword, None
+            elif getattr(db, "image_digest", None):
+                return None, None
+            else:
+                return None, "未能从当前微信进程提取 cfgDword / image_digest"
+        return getattr(db, "cfg_dword", None), None
     except Exception as exc:
+        if getattr(db, "cfg_dword", None) or getattr(db, "image_digest", None):
+            return getattr(db, "cfg_dword", None), None
         return None, f"{type(exc).__name__}: {exc}"
-    if not auto:
-        return None, "未能从当前微信进程提取 cfgDword"
-    master, cfg_dword, _wxid = auto
-    if master:
-        db.master_key = master
-    if cfg_dword:
-        db.cfg_dword = cfg_dword
-        return cfg_dword, None
-    return None, "提取结果中没有 cfgDword"
 
 
 def _detect_image_keys_fast(md: MediaDownloader):
@@ -1140,7 +1277,8 @@ def _detect_image_keys_fast(md: MediaDownloader):
 
         derived = md._derive_cfg_key()
         if derived:
-            return derived[0], xor_key
+            derived_xor = derived[1] if len(derived) > 1 and derived[1] is not None else None
+            return derived[0], (derived_xor or xor_key)
 
         aes_key = None
         image_key = getattr(md, "_image_key", None)
@@ -1367,7 +1505,7 @@ def _write_image_from_row(
 
         if not dat_reason:
             if magic == b"\x07\x08\x56\x32\x08\x07" and not image_keys:
-                dat_reason = "V2 图片缺少解密密钥"
+                dat_reason = "V2 图片缺少解密密钥（请在微信里点开任意一张原图后重试导出）"
             else:
                 try:
                     data = md.decrypt_image(
@@ -1405,7 +1543,7 @@ def _write_image_from_row(
                                 thumb_ext = ".jpg"
                             out = image_dir / f"{seq}_{lid}_thumb{thumb_ext}"
                             try:
-                                shutil.copy2(plain_thumb, out)
+                                _safe_copy_media_file(plain_thumb, out)
                             except OSError as exc:
                                 dat_reason = f"wxgf 缩略图复制失败：{exc}"
                             else:
@@ -1465,7 +1603,7 @@ def _write_image_from_row(
             ext = ".jpg"
         out = image_dir / f"{seq}_{lid}_thumb{ext}"
         try:
-            shutil.copy2(thumb, out)
+            _safe_copy_media_file(thumb, out)
         except OSError as exc:
             return None, f"缩略图复制失败：{exc}"
         return {
@@ -1555,9 +1693,10 @@ def _copy_file_from_row(
     out = file_dir / f"{seq}_{lid}_{out_name}"
 
     try:
-        if out.exists():
-            out = file_dir / f"{seq}_{lid}_{src.stat().st_size}_{out_name}"
-        shutil.copy2(src, out)
+        src_size = src.stat().st_size
+        if out.exists() and out.stat().st_size != src_size:
+            out = file_dir / f"{seq}_{lid}_{src_size}_{out_name}"
+        _safe_copy_media_file(src, out)
     except OSError as exc:
         return None, f"文件复制失败：{exc}"
 
@@ -1649,34 +1788,71 @@ def _voice_transcript(row: dict) -> str:
     return ""
 
 
-def _voice_data_from_row(db: WeChatDB, username: str, row: dict):
-    server_id = row.get("server_id")
-    local_id = row.get("local_id")
-    create_time = _normalize_timestamp(row.get("create_time"))
+class _VoiceDBSession:
+    """Cache opened media_*.db connections, Name2Id mappings, and VoiceInfo schemas."""
 
-    for item in getattr(db, "_db_files", []):
-        if len(item) < 2:
-            continue
-        rel, path = item[0], item[1]
-        if not Path(path).name.lower().startswith("media_"):
-            continue
-        conn = db._open(rel)
-        try:
-            has_name = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'"
-            ).fetchone()
-            has_voice = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='VoiceInfo'"
-            ).fetchone()
-            if not has_name or not has_voice:
+    def __init__(self, db: WeChatDB):
+        self.db = db
+        self._entries: list[dict] = []
+        self._chat_ids: dict[tuple[str, str], int | None] = {}
+        self._init_entries()
+
+    def _init_entries(self):
+        for item in getattr(self.db, "_db_files", []) or []:
+            if len(item) < 2:
                 continue
-            cid = conn.execute(
-                "SELECT rowid FROM Name2Id WHERE user_name=? LIMIT 1", (username,)
-            ).fetchone()
-            if not cid:
+            rel, path = item[0], item[1]
+            if not Path(path).name.lower().startswith("media_"):
                 continue
-            chat_id = cid[0]
-            cols = table_columns(conn, "VoiceInfo")
+            try:
+                conn = self.db._open(rel)
+            except Exception:
+                continue
+            try:
+                has_name = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'"
+                ).fetchone()
+                has_voice = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='VoiceInfo'"
+                ).fetchone()
+                if not has_name or not has_voice:
+                    conn.close()
+                    continue
+                cols = table_columns(conn, "VoiceInfo")
+                self._entries.append({
+                    "rel": rel,
+                    "conn": conn,
+                    "cols": cols,
+                })
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _chat_id(self, entry: dict, username: str) -> int | None:
+        key = (entry["rel"], username)
+        if key not in self._chat_ids:
+            try:
+                cid = entry["conn"].execute(
+                    "SELECT rowid FROM Name2Id WHERE user_name=? LIMIT 1",
+                    (username,),
+                ).fetchone()
+                self._chat_ids[key] = cid[0] if cid else None
+            except Exception:
+                self._chat_ids[key] = None
+        return self._chat_ids[key]
+
+    def fetch_voice_data(self, username: str, row: dict):
+        server_id = row.get("server_id")
+        local_id = row.get("local_id")
+        create_time = _normalize_timestamp(row.get("create_time"))
+
+        for entry in self._entries:
+            chat_id = self._chat_id(entry, username)
+            if not chat_id:
+                continue
+            cols = entry["cols"]
             attempts = []
             if server_id not in (None, "") and "svr_id" in cols:
                 attempts.append(("chat_name_id=? AND svr_id=?", [chat_id, server_id]))
@@ -1685,18 +1861,45 @@ def _voice_data_from_row(db: WeChatDB, username: str, row: dict):
             if create_time and "create_time" in cols:
                 attempts.append(("chat_name_id=? AND create_time=?", [chat_id, create_time]))
             for where, params in attempts:
-                found = conn.execute(
-                    f"SELECT voice_data FROM VoiceInfo WHERE {where} "
-                    "AND voice_data IS NOT NULL LIMIT 1",
-                    params,
-                ).fetchone()
-                if found and found[0]:
-                    return bytes(found[0]), None
-        except Exception:
-            continue
-        finally:
-            conn.close()
-    return None, "media_*.db 中没有匹配到 VoiceInfo.voice_data"
+                try:
+                    found = entry["conn"].execute(
+                        f"SELECT voice_data FROM VoiceInfo WHERE {where} "
+                        "AND voice_data IS NOT NULL LIMIT 1",
+                        params,
+                    ).fetchone()
+                    if found and found[0]:
+                        return bytes(found[0]), None
+                except Exception:
+                    continue
+        return None, "media_*.db 中没有匹配到 VoiceInfo.voice_data"
+
+    def close(self):
+        for entry in self._entries:
+            try:
+                entry["conn"].close()
+            except Exception:
+                pass
+        self._entries.clear()
+        self._chat_ids.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _voice_data_from_row(
+    db: WeChatDB,
+    username: str,
+    row: dict,
+    voice_session: _VoiceDBSession | None = None,
+):
+    if voice_session is not None:
+        return voice_session.fetch_voice_data(username, row)
+    with _VoiceDBSession(db) as session:
+        return session.fetch_voice_data(username, row)
 
 
 def _runtime_resource(*parts) -> Path:
@@ -1811,8 +2014,16 @@ def _decode_silk_to_wav(silk_path: Path, wav_path: Path):
     return False, f"SILK→WAV 失败：{err[:300] or '未知错误'}"
 
 
-def _write_voice_from_row(db, row, username, voice_dir: Path):
-    data, reason = _voice_data_from_row(db, username, row)
+def _write_voice_from_row(
+    db,
+    row,
+    username,
+    voice_dir: Path,
+    *,
+    voice_session: _VoiceDBSession | None = None,
+    defer_decode: bool = False,
+):
+    data, reason = _voice_data_from_row(db, username, row, voice_session=voice_session)
     transcript = _voice_transcript(row)
     if not data:
         return None, reason, transcript
@@ -1821,12 +2032,44 @@ def _write_voice_from_row(db, row, username, voice_dir: Path):
     seq = row.get("sort_seq") or row.get("local_id") or "voice"
     lid = row.get("local_id") or "0"
     silk_path = voice_dir / f"{seq}_{lid}.silk"
+    wav_path = voice_dir / f"{seq}_{lid}.wav"
+    voice_sha256 = hashlib.sha256(data).hexdigest()
+
+    # If a valid decoded WAV already exists (e.g. re-running full export), reuse it directly.
+    if wav_path.is_file() and wav_path.stat().st_size > 44:
+        _ensure_writable(wav_path)
+        media = {
+            "kind": "voice",
+            "path": str(wav_path),
+            "silk_path": None,
+            "format": "wav",
+            "decoded": True,
+            "transcript": transcript,
+            "voice_sha256": voice_sha256,
+            "previewable": False,
+        }
+        return media, None, transcript
+
     try:
+        _ensure_writable(silk_path)
         silk_path.write_bytes(data)
     except OSError as exc:
         return None, f"写入 SILK 失败：{exc}", transcript
 
-    wav_path = voice_dir / f"{seq}_{lid}.wav"
+    if defer_decode:
+        media = {
+            "kind": "voice",
+            "path": str(silk_path),
+            "silk_path": str(silk_path),
+            "wav_target": str(wav_path),
+            "format": "silk",
+            "decoded": False,
+            "transcript": transcript,
+            "voice_sha256": voice_sha256,
+            "previewable": False,
+        }
+        return media, None, transcript
+
     decoded, decode_reason = _decode_silk_to_wav(silk_path, wav_path)
 
     # 对普通用户只保留可直接播放的 WAV。
@@ -1844,306 +2087,93 @@ def _write_voice_from_row(db, row, username, voice_dir: Path):
         "format": "wav" if decoded else "silk",
         "decoded": decoded,
         "transcript": transcript,
-        "voice_sha256": hashlib.sha256(data).hexdigest(),
+        "voice_sha256": voice_sha256,
         "previewable": False,
     }
     return media, decode_reason, transcript
 
 
 
-SENSEVOICE_MODEL_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
-    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
-)
-SENSEVOICE_MODEL_SHA256 = "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+SENSEVOICE_MODEL_URL = asr_engine.ASR_MODELS["sensevoice"]["url"]
+SENSEVOICE_MODEL_SHA256 = asr_engine.ASR_MODELS["sensevoice"]["sha256_map"]["model.int8.onnx"]
 
 
 def _persistent_app_data_dir() -> Path:
-    """长期数据放在用户应用数据目录，不混进导出文件夹。"""
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
-        return Path(local_appdata) / "WeChat-Chat-Export-for-LLM"
-    return Path.home() / ".wechat-chat-export-for-llm"
+    return asr_engine.persistent_app_data_dir()
 
 
 def _persistent_sensevoice_dir() -> Path:
-    """模型放在用户目录，避免 PyInstaller onefile 每次启动后丢失。"""
-    return _persistent_app_data_dir() / "models" / "sensevoice"
+    return asr_engine.persistent_asr_model_dir("sensevoice")
 
 
 def _persistent_asr_cache_path() -> Path:
-    return _persistent_app_data_dir() / "cache" / "voice_asr_cache.json"
+    return asr_engine.persistent_asr_cache_path()
 
 
 def _find_sensevoice_model():
-    """返回本地 SenseVoice 模型与 tokens 路径。"""
-    persistent = _persistent_sensevoice_dir()
-    candidates = [
-        (persistent / "model.int8.onnx", persistent / "tokens.txt"),
-        (
-            _runtime_resource("tools", "asr", "sensevoice", "model.int8.onnx"),
-            _runtime_resource("tools", "asr", "sensevoice", "tokens.txt"),
-        ),
-        (
-            Path(__file__).resolve().parent / "tools" / "asr" / "sensevoice" / "model.int8.onnx",
-            Path(__file__).resolve().parent / "tools" / "asr" / "sensevoice" / "tokens.txt",
-        ),
-    ]
-    for model, tokens in candidates:
-        if model.exists() and tokens.exists():
-            return model, tokens
-    return None, None
+    """Backward-compatible lookup for legacy callers/tests."""
+    model_dir = asr_engine.find_asr_model("sensevoice", runtime_resource_fn=_runtime_resource)
+    if model_dir is None:
+        return None, None
+    return model_dir / "model.int8.onnx", model_dir / "tokens.txt"
 
 
 def _local_asr_runtime_status():
-    try:
-        import sherpa_onnx  # noqa: F401
-        import soundfile  # noqa: F401
-    except Exception as exc:
-        return False, f"本地语音识别运行库不可用：{type(exc).__name__}: {exc}"
-    return True, ""
+    return asr_engine.local_asr_runtime_status()
 
 
-def local_asr_status():
+def local_asr_status(model_id: str | None = None):
     """供 GUI/CLI 在开始导出前检查本地语音识别。"""
-    ok, reason = _local_asr_runtime_status()
-    if not ok:
-        return False, reason
-    model, tokens = _find_sensevoice_model()
-    if not model or not tokens:
-        return False, "未安装 SenseVoice 本地语音识别模型"
-    return True, ""
+    return asr_engine.local_asr_status(model_id, runtime_resource_fn=_runtime_resource)
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return asr_engine._sha256_file(path)
 
 
-def install_local_asr_model(progress=None):
-    """显式下载并安装 SenseVoice Small Int8 模型。不会上传聊天内容。"""
-    def log(message):
-        if progress:
-            progress(message)
-
-    ok, reason = _local_asr_runtime_status()
-    if not ok:
-        raise RuntimeError(reason)
-
-    existing_model, existing_tokens = _find_sensevoice_model()
-    if existing_model and existing_tokens:
-        if _sha256_file(existing_model).lower() == SENSEVOICE_MODEL_SHA256:
-            log("SenseVoice 模型已经安装，无需重复下载。")
-            return str(existing_model)
-
-    target_dir = _persistent_sensevoice_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="wechat-chat-export-asr-") as td:
-        td = Path(td)
-        archive = td / "sensevoice.tar.bz2"
-        log("正在下载 SenseVoice Small Int8 模型（约 230 MB）…")
-
-        request = urllib.request.Request(
-            SENSEVOICE_MODEL_URL,
-            headers={"User-Agent": f"WeChat-Chat-Export-for-LLM/{APP_VERSION}"},
-        )
-        with urllib.request.urlopen(request, timeout=60) as response, archive.open("wb") as f:
-            total = int(response.headers.get("Content-Length") or 0)
-            downloaded = 0
-            last_percent = -10
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    percent = int(downloaded * 100 / total)
-                    if percent >= last_percent + 10:
-                        last_percent = (percent // 10) * 10
-                        log(f"模型下载：{min(percent, 100)}%")
-
-        log("正在解压模型…")
-        model_tmp = td / "model.int8.onnx"
-        tokens_tmp = td / "tokens.txt"
-        license_tmp = td / "MODEL_LICENSE"
-        readme_tmp = td / "MODEL_README.md"
-
-        wanted = {
-            "model.int8.onnx": model_tmp,
-            "tokens.txt": tokens_tmp,
-            "LICENSE": license_tmp,
-            "README.md": readme_tmp,
-        }
-        found = set()
-        with tarfile.open(archive, "r:bz2") as tf:
-            for member in tf.getmembers():
-                name = Path(member.name).name
-                if name not in wanted or name in found or not member.isfile():
-                    continue
-                source = tf.extractfile(member)
-                if source is None:
-                    continue
-                with source, wanted[name].open("wb") as dst:
-                    shutil.copyfileobj(source, dst)
-                found.add(name)
-
-        if not model_tmp.exists() or not tokens_tmp.exists():
-            raise RuntimeError("下载的模型包缺少 model.int8.onnx 或 tokens.txt")
-
-        actual = _sha256_file(model_tmp).lower()
-        if actual != SENSEVOICE_MODEL_SHA256:
-            raise RuntimeError(
-                "SenseVoice 模型校验失败。"
-                f"\n预期 SHA-256：{SENSEVOICE_MODEL_SHA256}"
-                f"\n实际 SHA-256：{actual}"
-            )
-
-        log("模型校验通过，正在安装…")
-        for src_file, dest_name in (
-            (model_tmp, "model.int8.onnx"),
-            (tokens_tmp, "tokens.txt"),
-            (license_tmp, "MODEL_LICENSE"),
-            (readme_tmp, "MODEL_README.md"),
-        ):
-            if not src_file.exists():
-                continue
-            tmp_dest = target_dir / (dest_name + ".tmp")
-            shutil.copy2(src_file, tmp_dest)
-            os.replace(tmp_dest, target_dir / dest_name)
-
-    log("SenseVoice 本地语音识别模型安装完成。")
-    return str(target_dir / "model.int8.onnx")
+def install_local_asr_model(model_id: str | None = None, progress=None):
+    """显式下载并安装指定本地 ASR 模型。不会上传聊天内容。"""
+    return asr_engine.install_local_asr_model(
+        model_id,
+        progress=progress,
+        app_version=APP_VERSION,
+        runtime_resource_fn=_runtime_resource,
+    )
 
 
-def _create_local_asr_recognizer():
-    ok, reason = local_asr_status()
-    if not ok:
-        raise RuntimeError(reason)
-
-    import sherpa_onnx
-
-    model, tokens = _find_sensevoice_model()
-    return sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(model),
-        tokens=str(tokens),
-        num_threads=4,
-        language="auto",
-        use_itn=True,
-        debug=False,
-        provider="cpu",
+def _create_local_asr_recognizer(
+    model_id: str | None = None,
+    hotwords: str = "",
+    num_threads: int | None = None,
+):
+    return asr_engine.create_local_asr_recognizer(
+        model_id,
+        hotwords=hotwords,
+        num_threads=num_threads,
+        runtime_resource_fn=_runtime_resource,
     )
 
 
 def _asr_result_text(result) -> str:
-    text = getattr(result, "text", None)
-    if isinstance(text, str):
-        return clean_text(text)
-
-    if isinstance(result, str):
-        raw = result.strip()
-    else:
-        raw = str(result).strip()
-
-    if not raw:
-        return ""
-
-    try:
-        obj = json.loads(raw)
-        if isinstance(obj, dict) and isinstance(obj.get("text"), str):
-            return clean_text(obj["text"])
-    except Exception:
-        pass
-
-    return clean_text(raw)
+    return asr_engine._asr_result_text(result)
 
 
 def _transcribe_wav_local(recognizer, wav_path: Path):
-    try:
-        import soundfile as sf
-
-        audio, sample_rate = sf.read(
-            str(wav_path),
-            dtype="float32",
-            always_2d=True,
-        )
-        if len(audio) == 0:
-            return "", "WAV 没有音频采样"
-
-        # 微信语音通常是单声道；若遇到多声道则平均为单声道。
-        if audio.shape[1] == 1:
-            samples = audio[:, 0]
-        else:
-            samples = audio.mean(axis=1)
-
-        stream = recognizer.create_stream()
-        stream.accept_waveform(int(sample_rate), samples)
-        recognizer.decode_stream(stream)
-        text = _asr_result_text(stream.result)
-        if not text:
-            return "", "本地语音识别未返回文字"
-        return text, None
-    except Exception as exc:
-        return "", f"本地语音识别失败：{type(exc).__name__}: {exc}"
+    if hasattr(recognizer, "transcribe_wav"):
+        return recognizer.transcribe_wav(wav_path)
+    return asr_engine.LocalASRRecognizer("custom", recognizer).transcribe_wav(wav_path)
 
 
 def _read_asr_cache_file(path: Path) -> dict:
-    try:
-        if path.exists():
-            with path.open("r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return {
-                    str(k): str(v)
-                    for k, v in data.items()
-                    if isinstance(k, str) and isinstance(v, str) and v.strip()
-                }
-    except Exception:
-        pass
-    return {}
+    return asr_engine.read_asr_cache_file(path)
 
 
 def _load_asr_cache(out_root: Path):
-    """读取长期 ASR 缓存，并兼容迁移 v1.3.0 发布前测试版的旧缓存位置。"""
-    path = _persistent_asr_cache_path()
-    cache = _read_asr_cache_file(path)
-
-    legacy_path = out_root / ".voice_asr_cache.json"
-    legacy_cache = _read_asr_cache_file(legacy_path)
-    if legacy_cache:
-        changed = False
-        for key, value in legacy_cache.items():
-            if key not in cache:
-                cache[key] = value
-                changed = True
-
-        if changed or not path.exists():
-            _save_asr_cache(path, cache)
-
-        # 成功写入新位置后再移除旧缓存，让 exports 保持干净。
-        try:
-            if path.exists():
-                legacy_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    return path, cache
+    return asr_engine.load_asr_cache(out_root)
 
 
 def _save_asr_cache(path: Path, cache: dict):
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        # 缓存失败不能影响聊天导出本身。
-        pass
+    return asr_engine.save_asr_cache(path, cache)
 
 
 def _finder_text(node, path: str) -> str:
@@ -2431,7 +2461,7 @@ def _write_video_from_row(
     out = video_dir / f"{seq}_{lid}{ext}"
 
     try:
-        shutil.copy2(src, out)
+        _safe_copy_media_file(src, out)
     except OSError as exc:
         return None, f"复制视频失败：{exc}"
 
@@ -2561,6 +2591,21 @@ def _empty_media_stats() -> dict:
     }
 
 
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExportCancelledError("用户已取消导出。")
+
+
+def _emit_pct(progress_pct, done: int, total: int):
+    if progress_pct is None or total <= 0:
+        return
+    try:
+        pct = max(0.0, min(100.0, (done * 100.0) / total))
+        progress_pct(pct)
+    except Exception:
+        pass
+
+
 def _export_chat_impl(
     keyword: str | None = None,
     out_root="exports",
@@ -2579,6 +2624,13 @@ def _export_chat_impl(
     start_date=None,
     end_date=None,
     incremental=False,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = False,
+    split_chars: int = 0,
+    cancel_event=None,
+    progress_pct=None,
 ):
     def log(msg):
         if progress:
@@ -2587,8 +2639,11 @@ def _export_chat_impl(
     if transcribe_voices:
         export_voices = True
 
-    parse_date_range(start_date, end_date)
+    date_spec = parse_date_range(start_date, end_date)
+    selected_asr_model = asr_engine.normalize_model_id(asr_model)
+    norm_hotwords = asr_engine.normalize_hotwords(asr_hotwords)
 
+    _check_cancelled(cancel_event)
     if db is None:
         if db_dir:
             db_dir = resolve_db_dir(db_dir)
@@ -2609,12 +2664,39 @@ def _export_chat_impl(
     is_group = username.endswith("@chatroom")
     log(f"已识别：{'群聊' if is_group else '私聊'} · {target_name}")
     log("正在读取消息…")
-    rows = load_rows(db, username)
-    if not rows:
-        raise EmptyConversationError("没有读取到该会话的消息。")
 
     out_root = Path(out_root)
     base_chat_dir = out_root / safe_folder_name(folder_name or target_name)
+
+    # SQL pushdown for incremental mode when a numeric sort_seq watermark exists.
+    total_rows_override = None
+    if incremental and not date_spec:
+        wm = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
+        last_seq = int(wm.get("last_sort_seq") or 0) if isinstance(wm, dict) else 0
+        if last_seq > 0:
+            total_rows_override = count_rows(db, username)
+            if total_rows_override == 0:
+                raise EmptyConversationError("没有读取到该会话的消息。")
+            rows = load_rows(db, username, min_sort_seq=last_seq)
+        else:
+            rows = load_rows(db, username)
+            if not rows:
+                raise EmptyConversationError("没有读取到该会话的消息。")
+    elif date_spec is not None and not incremental:
+        total_rows_override = count_rows(db, username)
+        if total_rows_override == 0:
+            raise EmptyConversationError("没有读取到该会话的消息。")
+        rows = load_rows(
+            db,
+            username,
+            start_ts=date_spec.start_ts,
+            end_ts=date_spec.end_ts,
+        )
+    else:
+        rows = load_rows(db, username)
+        if not rows:
+            raise EmptyConversationError("没有读取到该会话的消息。")
+
     plan = plan_export_scope(
         rows,
         out_root=out_root,
@@ -2624,6 +2706,9 @@ def _export_chat_impl(
         end_date=end_date,
         incremental=incremental,
     )
+    if total_rows_override is not None:
+        plan.total_rows = total_rows_override
+
     if plan.empty_reason is not None:
         if plan.empty_reason == "no_new_messages":
             last_text = (
@@ -2633,6 +2718,7 @@ def _export_chat_impl(
             log(f"没有新增消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
         else:
             log(f"{plan.scope_label}：没有符合条件的消息，跳过导出。")
+        _emit_pct(progress_pct, 1, 1)
         return {
             "chat_name": target_name,
             "is_group": is_group,
@@ -2648,6 +2734,8 @@ def _export_chat_impl(
             "media_stats": _empty_media_stats(),
             "output_dir": str(base_chat_dir.resolve()),
             "txt": None,
+            "compact_txt": None,
+            "chunk_files": [],
             "md": None,
             "json": None,
         }
@@ -2673,6 +2761,8 @@ def _export_chat_impl(
     sender_counts = Counter()
 
     for idx, row in enumerate(rows, 1):
+        if idx % 500 == 0:
+            _check_cancelled(cancel_event)
         raw_type = row.get("local_type")
         t = low_type(raw_type)
         type_counts[str(t)] = type_counts.get(str(t), 0) + 1
@@ -2745,6 +2835,7 @@ def _export_chat_impl(
             or _finder_feed_from_row(r) is not None
             for r in rows
         )
+        voice_rows_exist = export_voices and any(low_type(r.get("local_type")) == 34 for r in rows)
         image_index, image_keys, file_index, video_index = {}, None, {}, {}
         image_failures, file_failures, voice_failures, video_failures = Counter(), Counter(), Counter(), Counter()
 
@@ -2764,6 +2855,8 @@ def _export_chat_impl(
                 except Exception:
                     pass
                 log("已获取图片解密配置。")
+            elif getattr(db, "image_digest", None):
+                log("已获取微信 4.2+ 图片解密摘要。")
             elif cfg_error:
                 log(f"图片解密配置暂未获取：{cfg_error}")
             if image_index:
@@ -2773,7 +2866,7 @@ def _export_chat_impl(
                 else:
                     image_keys = _detect_image_keys_fast(md)
                     cache["image_keys"] = image_keys
-                    log("图片解密密钥已就绪。" if image_keys else "未获取到图片解密密钥；将优先回退导出微信明文缩略图。")
+                    log("图片解密密钥已就绪。" if image_keys else "未获取到图片解密密钥（可先在微信内点击原图查看后重试）；将优先回退导出微信明文缩略图。")
 
         if file_rows_exist:
             if "file_index" in cache:
@@ -2790,29 +2883,37 @@ def _export_chat_impl(
             video_index = _index_video_files(db, username)
             log(f"已索引本机视频缓存：{video_index.get('count', 0)} 个 MP4。")
 
-        if export_voices and _find_rust_silk() is None:
+        if voice_rows_exist and _find_rust_silk() is None:
             log("未找到 rust-silk：语音仍会导出为 SILK，但暂不能自动生成 WAV。")
 
         asr_recognizer = None
         asr_cache_path = None
         asr_cache = {}
         asr_cache_dirty = False
+        asr_unsaved_count = 0
         asr_failures = Counter()
-        if transcribe_voices:
-            ok, reason = local_asr_status()
+        if transcribe_voices and voice_rows_exist:
+            ok, reason = local_asr_status(selected_asr_model)
             if not ok:
                 raise RuntimeError(
                     reason
                     + "。请先安装本地语音识别模型后重新导出。"
                 )
-            if "asr_bundle" in cache:
-                asr_recognizer, asr_cache_path, asr_cache = cache["asr_bundle"]
-                log("复用已加载的 SenseVoice 本地语音识别模型。")
+            model_short = asr_engine.ASR_MODELS[selected_asr_model]["short_name"]
+            asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords)
+            if asr_bundle_key in cache:
+                asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
+                log(f"复用已加载的 {model_short} 本地语音识别模型。")
             else:
-                log("正在加载 SenseVoice 本地语音识别模型（CPU，4 线程）…")
-                asr_recognizer = _create_local_asr_recognizer()
+                threads = asr_engine.default_asr_threads()
+                log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
+                asr_recognizer = _create_local_asr_recognizer(
+                    selected_asr_model,
+                    hotwords=norm_hotwords,
+                    num_threads=threads,
+                )
                 asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
-                cache["asr_bundle"] = (
+                cache[asr_bundle_key] = (
                     asr_recognizer,
                     asr_cache_path,
                     asr_cache,
@@ -2824,134 +2925,240 @@ def _export_chat_impl(
         voice_dir = chat_dir / "media" / "voices"
         video_dir = chat_dir / "media" / "videos"
 
-        for idx, (row, msg) in enumerate(zip(rows, parsed), 1):
-            t = low_type(row.get("local_type"))
-            if export_images and t == 3:
-                media_stats["images_requested"] += 1
-                media, reason = _write_image_from_row(db, md, row, username, image_index, image_dir, image_keys)
-                if media:
-                    msg["media"] = _relativize_media(chat_dir, media)
-                    media_stats["images_exported"] += 1
-                else:
-                    reason = reason or "未知原因"; image_failures[reason] += 1
-                    msg["media"] = {"kind": "image", "available": False, "path": None, "reason": reason}
+        own_voice_session = None
+        if voice_rows_exist:
+            if "voice_session" in cache and cache["voice_session"] is not None:
+                voice_session = cache["voice_session"]
+            else:
+                own_voice_session = _VoiceDBSession(db)
+                voice_session = own_voice_session
+        else:
+            voice_session = None
 
-            elif export_files and t == 49 and msg["content"].startswith("[文件]"):
-                media_stats["files_requested"] += 1
-                media, reason = _copy_file_from_row(md, row, msg["content"], file_index, file_dir)
-                if media:
-                    msg["media"] = _relativize_media(chat_dir, media)
-                    media_stats["files_exported"] += 1
-                else:
-                    reason = reason or "未知原因"; file_failures[reason] += 1
-                    msg["media"] = {"kind": "file", "available": False, "path": None, "reason": reason}
+        voice_entries: list[tuple[dict, dict]] = []
+        pending_decodes: list[tuple[dict, dict]] = []
 
-            elif export_voices and t == 34:
-                media_stats["voices_requested"] += 1
-                media, reason, transcript = _write_voice_from_row(db, row, username, voice_dir)
+        try:
+            total_rows_n = len(rows)
+            for idx, (row, msg) in enumerate(zip(rows, parsed), 1):
+                if idx % 25 == 0:
+                    _check_cancelled(cancel_event)
+                    _emit_pct(progress_pct, idx, total_rows_n * (2 if transcribe_voices and voice_rows_exist else 1))
 
-                if transcript:
-                    msg["transcript"] = transcript
-                    msg["transcript_source"] = "wechat"
-                    media_stats["voice_transcripts"] += 1
-                    media_stats["voice_transcripts_native"] += 1
+                t = low_type(row.get("local_type"))
+                if export_images and t == 3:
+                    media_stats["images_requested"] += 1
+                    media, reason = _write_image_from_row(db, md, row, username, image_index, image_dir, image_keys)
+                    if media:
+                        msg["media"] = _relativize_media(chat_dir, media)
+                        media_stats["images_exported"] += 1
+                    else:
+                        reason = reason or "未知原因"; image_failures[reason] += 1
+                        msg["media"] = {"kind": "image", "available": False, "path": None, "reason": reason}
 
-                if media:
-                    media_stats["voices_exported"] += 1
-                    if media.get("decoded"):
-                        media_stats["voices_decoded"] += 1
-                    elif reason:
+                elif export_files and t == 49 and msg["content"].startswith("[文件]"):
+                    media_stats["files_requested"] += 1
+                    media, reason = _copy_file_from_row(md, row, msg["content"], file_index, file_dir)
+                    if media:
+                        msg["media"] = _relativize_media(chat_dir, media)
+                        media_stats["files_exported"] += 1
+                    else:
+                        reason = reason or "未知原因"; file_failures[reason] += 1
+                        msg["media"] = {"kind": "file", "available": False, "path": None, "reason": reason}
+
+                elif export_voices and t == 34:
+                    media_stats["voices_requested"] += 1
+                    media, reason, transcript = _write_voice_from_row(
+                        db,
+                        row,
+                        username,
+                        voice_dir,
+                        voice_session=voice_session,
+                        defer_decode=True,
+                    )
+
+                    if transcript:
+                        msg["transcript"] = transcript
+                        msg["transcript_source"] = "wechat"
+                        media_stats["voice_transcripts"] += 1
+                        media_stats["voice_transcripts_native"] += 1
+
+                    if media:
+                        media_stats["voices_exported"] += 1
+                        if media.get("decoded"):
+                            media_stats["voices_decoded"] += 1
+                            voice_entries.append((msg, media))
+                        elif media.get("wav_target"):
+                            pending_decodes.append((msg, media))
+                            voice_entries.append((msg, media))
+                        else:
+                            if reason:
+                                voice_failures[reason] += 1
+                            voice_entries.append((msg, media))
+                    else:
+                        reason = reason or "未知原因"
                         voice_failures[reason] += 1
+                        if transcribe_voices and not msg.get("transcript"):
+                            media_stats["voice_transcripts_failed"] += 1
+                            asr_failures["语音文件未成功导出"] += 1
+                        msg["media"] = {
+                            "kind": "voice",
+                            "available": False,
+                            "path": None,
+                            "reason": reason,
+                            "transcript": transcript,
+                        }
 
-                    # 用户明确勾选后才运行本地 ASR。
-                    if transcribe_voices and not msg.get("transcript"):
-                        if media.get("decoded") and str(media.get("path") or "").lower().endswith(".wav"):
-                            cache_key = media.get("voice_sha256") or ""
-                            cached = asr_cache.get(cache_key) if cache_key else None
-                            if cached:
-                                msg["transcript"] = cached
-                                msg["transcript_source"] = "local_asr"
-                                media["transcript"] = cached
-                                media["transcript_source"] = "local_asr"
-                                media_stats["voice_transcripts"] += 1
-                                media_stats["voice_transcripts_local"] += 1
-                                media_stats["voice_transcripts_cached"] += 1
+                elif export_videos and (
+                    t in {43, 62} or msg.get("finder_feed")
+                ):
+                    media_stats["videos_requested"] += 1
+                    media, reason = _write_video_from_row(
+                        row,
+                        video_index,
+                        video_dir,
+                        finder_feed=msg.get("finder_feed"),
+                    )
+                    if media:
+                        msg["media"] = _relativize_media(chat_dir, media)
+                        media_stats["videos_exported"] += 1
+                    else:
+                        reason = reason or "未知原因"
+                        video_failures[reason] += 1
+                        msg["media"] = {
+                            "kind": "video",
+                            "available": False,
+                            "path": None,
+                            "reason": reason,
+                            "source": (
+                                "finder_feed"
+                                if msg.get("finder_feed")
+                                else "video_message"
+                            ),
+                        }
+
+                if progress and idx % 200 == 0:
+                    log(
+                        f"附件处理进度：{idx}/{len(rows)}，"
+                        f"图片 {media_stats['images_exported']}/{media_stats['images_requested']}，"
+                        f"文件 {media_stats['files_exported']}/{media_stats['files_requested']}，"
+                        f"语音 {media_stats['voices_exported']}/{media_stats['voices_requested']}，"
+                        f"视频 {media_stats['videos_exported']}/{media_stats['videos_requested']}"
+                    )
+
+            # Stage 2: Concurrent SILK -> WAV decoding.
+            if pending_decodes:
+                _check_cancelled(cancel_event)
+                silk_exe = _find_rust_silk()
+                if silk_exe is None:
+                    reason = "未找到 rust-silk 解码器；已保留原始 SILK"
+                    for _msg, media in pending_decodes:
+                        media.pop("wav_target", None)
+                        voice_failures[reason] += 1
+                else:
+                    max_workers = min(8, os.cpu_count() or 4)
+                    log(f"正在并发解码 {len(pending_decodes)} 条语音为 WAV（{max_workers} 线程）…")
+
+                    def _decode_one(pair):
+                        _m, med = pair
+                        silk_p = Path(med["silk_path"])
+                        wav_p = Path(med["wav_target"])
+                        ok_dec, dec_reason = _decode_silk_to_wav(silk_p, wav_p)
+                        return pair, ok_dec, dec_reason
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futures = [pool.submit(_decode_one, item) for item in pending_decodes]
+                        for fut in concurrent.futures.as_completed(futures):
+                            _check_cancelled(cancel_event)
+                            (msg_item, med_item), ok_dec, dec_reason = fut.result()
+                            wav_p = Path(med_item.pop("wav_target"))
+                            silk_p = Path(med_item["silk_path"])
+                            if ok_dec:
+                                try:
+                                    silk_p.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                med_item["path"] = str(wav_p)
+                                med_item["silk_path"] = None
+                                med_item["format"] = "wav"
+                                med_item["decoded"] = True
+                                media_stats["voices_decoded"] += 1
                             else:
-                                asr_text, asr_reason = _transcribe_wav_local(
-                                    asr_recognizer,
-                                    Path(media["path"]),
-                                )
-                                if asr_text:
-                                    msg["transcript"] = asr_text
-                                    msg["transcript_source"] = "local_asr"
-                                    media["transcript"] = asr_text
-                                    media["transcript_source"] = "local_asr"
-                                    media_stats["voice_transcripts"] += 1
-                                    media_stats["voice_transcripts_local"] += 1
-                                    if cache_key:
-                                        asr_cache[cache_key] = asr_text
-                                        asr_cache_dirty = True
-                                else:
-                                    media_stats["voice_transcripts_failed"] += 1
-                                    asr_failures[asr_reason or "未知识别错误"] += 1
+                                if dec_reason:
+                                    voice_failures[dec_reason] += 1
+
+            # Stage 3: Local ASR transcription with periodic checkpointing.
+            asr_targets = [
+                (msg, media)
+                for msg, media in voice_entries
+                if transcribe_voices and not msg.get("transcript")
+            ]
+            if asr_targets:
+                log(f"正在进行本地语音转文字（待处理 {len(asr_targets)} 条）…")
+            for asr_idx, (msg, media) in enumerate(asr_targets, 1):
+                _check_cancelled(cancel_event)
+                _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
+                if media.get("decoded") and str(media.get("path") or "").lower().endswith(".wav"):
+                    voice_sha = media.get("voice_sha256") or ""
+                    cached = None if retranscribe else asr_engine.lookup_asr_cache(
+                        asr_cache,
+                        voice_sha,
+                        selected_asr_model,
+                        norm_hotwords,
+                    )
+                    if cached:
+                        msg["transcript"] = cached
+                        msg["transcript_source"] = "local_asr"
+                        media["transcript"] = cached
+                        media["transcript_source"] = "local_asr"
+                        media_stats["voice_transcripts"] += 1
+                        media_stats["voice_transcripts_local"] += 1
+                        media_stats["voice_transcripts_cached"] += 1
+                    else:
+                        asr_text, asr_reason = _transcribe_wav_local(
+                            asr_recognizer,
+                            Path(media["path"]),
+                        )
+                        if asr_text:
+                            msg["transcript"] = asr_text
+                            msg["transcript_source"] = "local_asr"
+                            media["transcript"] = asr_text
+                            media["transcript_source"] = "local_asr"
+                            media_stats["voice_transcripts"] += 1
+                            media_stats["voice_transcripts_local"] += 1
+                            cache_key = asr_engine.make_asr_cache_key(
+                                voice_sha,
+                                selected_asr_model,
+                                norm_hotwords,
+                            )
+                            if cache_key:
+                                asr_cache[cache_key] = asr_text
+                                asr_cache_dirty = True
+                                asr_unsaved_count += 1
+                                if asr_unsaved_count >= 25 and asr_cache_path:
+                                    _save_asr_cache(asr_cache_path, asr_cache)
+                                    asr_unsaved_count = 0
+                                    asr_cache_dirty = False
                         else:
                             media_stats["voice_transcripts_failed"] += 1
-                            asr_failures["语音未成功转换为 WAV，无法进行本地识别"] += 1
-
-                    msg["media"] = _relativize_media(chat_dir, media)
+                            asr_failures[asr_reason or "未知识别错误"] += 1
                 else:
-                    reason = reason or "未知原因"
-                    voice_failures[reason] += 1
-                    if transcribe_voices and not msg.get("transcript"):
-                        media_stats["voice_transcripts_failed"] += 1
-                        asr_failures["语音文件未成功导出"] += 1
-                    msg["media"] = {
-                        "kind": "voice",
-                        "available": False,
-                        "path": None,
-                        "reason": reason,
-                        "transcript": transcript,
-                    }
+                    media_stats["voice_transcripts_failed"] += 1
+                    asr_failures["语音未成功转换为 WAV，无法进行本地识别"] += 1
 
-            elif export_videos and (
-                t in {43, 62} or msg.get("finder_feed")
-            ):
-                media_stats["videos_requested"] += 1
-                media, reason = _write_video_from_row(
-                    row,
-                    video_index,
-                    video_dir,
-                    finder_feed=msg.get("finder_feed"),
-                )
-                if media:
-                    msg["media"] = _relativize_media(chat_dir, media)
-                    media_stats["videos_exported"] += 1
-                else:
-                    reason = reason or "未知原因"
-                    video_failures[reason] += 1
-                    msg["media"] = {
-                        "kind": "video",
-                        "available": False,
-                        "path": None,
-                        "reason": reason,
-                        "source": (
-                            "finder_feed"
-                            if msg.get("finder_feed")
-                            else "video_message"
-                        ),
-                    }
+                if progress and asr_idx % 20 == 0:
+                    log(
+                        f"语音转文字进度：{asr_idx}/{len(asr_targets)}（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}）"
+                    )
 
-            if progress and idx % 200 == 0:
-                log(
-                    f"附件处理进度：{idx}/{len(rows)}，"
-                    f"图片 {media_stats['images_exported']}/{media_stats['images_requested']}，"
-                    f"文件 {media_stats['files_exported']}/{media_stats['files_requested']}，"
-                    f"语音 {media_stats['voices_exported']}/{media_stats['voices_requested']}，"
-                    f"视频 {media_stats['videos_exported']}/{media_stats['videos_requested']}"
-                )
-
-    if transcribe_voices and 'asr_cache_dirty' in locals() and asr_cache_dirty and asr_cache_path:
-        _save_asr_cache(asr_cache_path, asr_cache)
+            for msg, media in voice_entries:
+                media.pop("wav_target", None)
+                msg["media"] = _relativize_media(chat_dir, media)
+        finally:
+            if transcribe_voices and asr_cache_dirty and asr_cache_path:
+                _save_asr_cache(asr_cache_path, asr_cache)
+            if own_voice_session is not None:
+                own_voice_session.close()
 
     txt_path = chat_dir / f"{plan.file_prefix}_for_llm.txt"
     md_path = chat_dir / f"{plan.file_prefix}_for_llm.md"
@@ -2959,6 +3166,23 @@ def _export_chat_impl(
     scope_note = plan.scope_label if plan.mode != "full" else None
     _write_txt(parsed, txt_path, is_group, target_name, scope_note=scope_note)
     _write_markdown(parsed, md_path, is_group, target_name, scope_note=scope_note)
+
+    compact_txt_path = None
+    if llm_compact:
+        compact_txt_path = chat_dir / f"{plan.file_prefix}_for_llm_compact.txt"
+        write_llm_compact_txt(
+            parsed,
+            compact_txt_path,
+            is_group,
+            target_name,
+            app_version=APP_VERSION,
+            scope_note=scope_note,
+        )
+
+    chunk_files: list[Path] = []
+    if split_chars and int(split_chars) > 0:
+        chunk_target = compact_txt_path or txt_path
+        chunk_files = split_text_by_date_chunks(chunk_target, int(split_chars))
 
     watermark_after = plan.watermark_before
     if plan.should_update_watermark and rows:
@@ -3031,6 +3255,7 @@ def _export_chat_impl(
             )
             log(f"语音转文字提示：{summary}")
 
+    _emit_pct(progress_pct, 1, 1)
     return {
         "chat_name": target_name,
         "is_group": is_group,
@@ -3046,6 +3271,8 @@ def _export_chat_impl(
         "media_stats": media_stats,
         "output_dir": str(chat_dir.resolve()),
         "txt": str(txt_path.resolve()),
+        "compact_txt": str(compact_txt_path.resolve()) if compact_txt_path else None,
+        "chunk_files": [str(p.resolve()) for p in chunk_files],
         "md": str(md_path.resolve()),
         "json": str(json_path.resolve()),
     }
@@ -3304,6 +3531,13 @@ def _export_all_chats_impl(
     start_date=None,
     end_date=None,
     incremental=False,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = False,
+    split_chars: int = 0,
+    cancel_event=None,
+    progress_pct=None,
 ):
     def log(message):
         if progress:
@@ -3313,6 +3547,7 @@ def _export_all_chats_impl(
         export_voices = True
 
     parse_date_range(start_date, end_date)
+    _check_cancelled(cancel_event)
 
     if db_dir:
         db_dir = resolve_db_dir(db_dir)
@@ -3346,93 +3581,111 @@ def _export_all_chats_impl(
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     index_cache = {}
+    batch_voice_session = _VoiceDBSession(db) if export_voices else None
+    if batch_voice_session is not None:
+        index_cache["voice_session"] = batch_voice_session
     results = []
     exported = skipped_empty = failed = total_messages = 0
 
-    for position, contact in enumerate(chats, 1):
-        name = contact.get("name") or contact["username"]
-        folder = _stable_batch_folder(contact["username"])
-        entry = {
-            "name": name,
-            "username": contact["username"],
-            "is_group": bool(contact["is_group"]),
-            "last_time": contact.get("last_time"),
-            "last_time_text": _batch_time_text(contact.get("last_time")),
-            "folder": folder,
-            "status": "failed",
-            "message_count": 0,
-            "output_dir": None,
-            "txt": None,
-            "md": None,
-            "json": None,
-            "media_stats": None,
-            "sender_resolution_counts": None,
-            "error": None,
-        }
-        kind = "群聊" if entry["is_group"] else "私聊"
-        log(f"[{position}/{len(chats)}] {kind}：{name}")
+    try:
+        for position, contact in enumerate(chats, 1):
+            _check_cancelled(cancel_event)
+            _emit_pct(progress_pct, position - 1, len(chats))
+            name = contact.get("name") or contact["username"]
+            folder = _stable_batch_folder(contact["username"])
+            entry = {
+                "name": name,
+                "username": contact["username"],
+                "is_group": bool(contact["is_group"]),
+                "last_time": contact.get("last_time"),
+                "last_time_text": _batch_time_text(contact.get("last_time")),
+                "folder": folder,
+                "status": "failed",
+                "message_count": 0,
+                "output_dir": None,
+                "txt": None,
+                "md": None,
+                "json": None,
+                "media_stats": None,
+                "sender_resolution_counts": None,
+                "error": None,
+            }
+            kind = "群聊" if entry["is_group"] else "私聊"
+            log(f"[{position}/{len(chats)}] {kind}：{name}")
 
-        try:
-            result = _export_chat_impl(
-                out_root=out_root,
-                progress=progress,
-                export_images=export_images,
-                export_files=export_files,
-                export_voices=export_voices,
-                export_videos=export_videos,
-                transcribe_voices=transcribe_voices,
-                db=db,
-                contact=contact,
-                folder_name=folder,
-                index_cache=index_cache,
-                start_date=start_date,
-                end_date=end_date,
-                incremental=incremental,
-            )
-        except EmptyConversationError as exc:
-            entry["status"] = "skipped_empty"
-            entry["error"] = str(exc)
-            skipped_empty += 1
-            log(f"该会话没有可读取的本地消息，已跳过：{name}")
-        except Exception as exc:
-            entry["status"] = "failed"
-            entry["error"] = f"{type(exc).__name__}: {exc}"
-            failed += 1
-            log(f"该会话导出失败，继续下一个：{entry['error']}")
-        else:
-            if result.get("no_new_messages"):
-                entry["status"] = "skipped_up_to_date"
+            try:
+                result = _export_chat_impl(
+                    out_root=out_root,
+                    progress=progress,
+                    export_images=export_images,
+                    export_files=export_files,
+                    export_voices=export_voices,
+                    export_videos=export_videos,
+                    transcribe_voices=transcribe_voices,
+                    db=db,
+                    contact=contact,
+                    folder_name=folder,
+                    index_cache=index_cache,
+                    start_date=start_date,
+                    end_date=end_date,
+                    incremental=incremental,
+                    asr_model=asr_model,
+                    asr_hotwords=asr_hotwords,
+                    retranscribe=retranscribe,
+                    llm_compact=llm_compact,
+                    split_chars=split_chars,
+                    cancel_event=cancel_event,
+                )
+            except ExportCancelledError:
+                raise
+            except EmptyConversationError as exc:
+                entry["status"] = "skipped_empty"
+                entry["error"] = str(exc)
                 skipped_empty += 1
-            elif result.get("no_matching_messages"):
-                entry["status"] = "skipped_empty_range"
-                skipped_empty += 1
+                log(f"该会话没有可读取的本地消息，已跳过：{name}")
+            except Exception as exc:
+                entry["status"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+                failed += 1
+                log(f"该会话导出失败，继续下一个：{entry['error']}")
             else:
-                rel_folder = folder
-                try:
-                    rel_folder = (
-                        Path(result["output_dir"])
-                        .resolve()
-                        .relative_to(out_root.resolve())
-                        .as_posix()
-                    )
-                except Exception:
-                    pass
-                entry.update({
-                    "status": "exported",
-                    "relative_folder": rel_folder,
-                    "message_count": result["message_count"],
-                    "output_dir": result["output_dir"],
-                    "txt": result["txt"],
-                    "md": result["md"],
-                    "json": result["json"],
-                    "media_stats": result["media_stats"],
-                    "sender_resolution_counts": result["sender_resolution_counts"],
-                })
-                exported += 1
-                total_messages += result["message_count"]
+                if result.get("no_new_messages"):
+                    entry["status"] = "skipped_up_to_date"
+                    skipped_empty += 1
+                elif result.get("no_matching_messages"):
+                    entry["status"] = "skipped_empty_range"
+                    skipped_empty += 1
+                else:
+                    rel_folder = folder
+                    try:
+                        rel_folder = (
+                            Path(result["output_dir"])
+                            .resolve()
+                            .relative_to(out_root.resolve())
+                            .as_posix()
+                        )
+                    except Exception:
+                        pass
+                    entry.update({
+                        "status": "exported",
+                        "relative_folder": rel_folder,
+                        "message_count": result["message_count"],
+                        "output_dir": result["output_dir"],
+                        "txt": result["txt"],
+                        "md": result["md"],
+                        "json": result["json"],
+                        "media_stats": result["media_stats"],
+                        "sender_resolution_counts": result["sender_resolution_counts"],
+                    })
+                    exported += 1
+                    total_messages += result["message_count"]
 
-        results.append(entry)
+            results.append(entry)
+    finally:
+        if batch_voice_session is not None:
+            batch_voice_session.close()
 
+    _emit_pct(progress_pct, len(chats), len(chats))
     meta = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "discovered_total": discovered_total,
@@ -3481,6 +3734,13 @@ def export_all_chats(
     start_date=None,
     end_date=None,
     incremental=False,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = False,
+    split_chars: int = 0,
+    cancel_event=None,
+    progress_pct=None,
 ):
     """Export all reliably identified local private/group conversations."""
     parse_date_range(start_date, end_date)
@@ -3519,6 +3779,13 @@ def export_all_chats(
                 start_date=start_date,
                 end_date=end_date,
                 incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=progress_pct,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -3534,7 +3801,7 @@ def export_all_chats(
 
 
 def export_chat(
-    keyword: str,
+    keyword: str | None,
     out_root="exports",
     progress=None,
     export_images=False,
@@ -3546,6 +3813,14 @@ def export_chat(
     start_date=None,
     end_date=None,
     incremental=False,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = False,
+    split_chars: int = 0,
+    cancel_event=None,
+    progress_pct=None,
+    contact: dict | None = None,
 ):
     parse_date_range(start_date, end_date)
     # 导出前顺便清理本项目上次异常退出留下、且已确认失效的工作目录。
@@ -3576,9 +3851,17 @@ def export_chat(
                 transcribe_voices=transcribe_voices,
                 db_dir=db_dir,
                 workdir=str(workdir),
+                contact=contact,
                 start_date=start_date,
                 end_date=end_date,
                 incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=progress_pct,
             )
     except BaseException:
         # KeyboardInterrupt / SystemExit 也先尽力删除本次敏感工作目录，再原样抛出。
@@ -3592,3 +3875,36 @@ def export_chat(
     result["sensitive_cache_cleanup"] = cleanup_ok
     result["sensitive_cache_cleanup_error"] = cleanup_error
     return result
+
+
+def list_available_chats(db_dir=None, progress=None) -> list[dict]:
+    """Safely enumerate all reliably identifiable local chats inside a one-time sandbox."""
+    clear_current_sensitive_cache()
+    workdir = _create_sensitive_workdir()
+    try:
+        with _upstream_sensitive_sandbox(workdir):
+            resolved_dir = resolve_db_dir(db_dir) if db_dir else None
+            db = WeChatDB(db_dir=resolved_dir, workdir=str(workdir))
+            chats, _unresolved = _batch_chat_candidates(db, progress=progress)
+            for item in chats:
+                item["last_time_text"] = _batch_time_text(item.get("last_time"))
+            return chats
+    finally:
+        _cleanup_sensitive_workdir(workdir, progress=progress)
+
+
+def merge_chat_exports_dir(
+    base_chat_dir,
+    *,
+    llm_compact: bool = True,
+    split_chars: int = 0,
+) -> dict:
+    """Merge chat_full_parsed.json and all delta_*/chat_delta_parsed.json for a chat."""
+    return merge_chat_exports(
+        Path(base_chat_dir),
+        llm_compact=llm_compact,
+        split_chars=split_chars,
+        write_txt_fn=_write_txt,
+        write_md_fn=_write_markdown,
+        app_version=APP_VERSION,
+    )

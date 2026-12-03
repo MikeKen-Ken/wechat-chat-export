@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 import argparse
 
+from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL
 from exporter_core import (
     clear_sensitive_cache,
     export_all_chats,
     export_chat,
     install_local_asr_model,
     install_rust_silk,
+    list_available_chats,
+    merge_chat_exports_dir,
 )
 
 
@@ -29,12 +32,49 @@ if __name__ == "__main__":
     p.add_argument(
         "--transcribe-voices",
         action="store_true",
-        help="用本地 SenseVoice 将导出的语音转成文字；会自动开启语音导出",
+        help="用本地 ASR 模型将导出的语音转成文字；会自动开启语音导出",
+    )
+    p.add_argument(
+        "--asr-model",
+        choices=tuple(ASR_MODELS.keys()),
+        default=DEFAULT_ASR_MODEL,
+        help=f"选择本地语音识别模型（默认：{DEFAULT_ASR_MODEL}）",
+    )
+    p.add_argument(
+        "--asr-hotwords",
+        default="",
+        help="热词/专有词汇（逗号分隔，仅 Qwen3-ASR 支持，如：公会战,合服,开新服）",
+    )
+    p.add_argument(
+        "--retranscribe",
+        action="store_true",
+        help="忽略已有本地识别缓存，使用当前模型强制重新转写语音",
+    )
+    p.add_argument(
+        "--llm-compact",
+        action="store_true",
+        help="额外生成精简版 *_for_llm_compact.txt（语音直接内联文本、合并短间隔连续发言）",
+    )
+    p.add_argument(
+        "--split-chars",
+        type=int,
+        default=0,
+        help="按最大字符数沿日期边界切分输出 *_part01.txt（0 表示不切分）",
     )
     p.add_argument(
         "--media",
         action="store_true",
         help="同时开启图片、文件、语音和视频导出",
+    )
+    p.add_argument(
+        "--list-chats",
+        action="store_true",
+        help="列出本机可可靠识别的所有私聊和群聊后退出",
+    )
+    p.add_argument(
+        "--merge-dir",
+        default=None,
+        help="合并指定聊天导出目录中的 chat_full_parsed.json 与所有 delta_* 增量",
     )
     p.add_argument(
         "--all",
@@ -54,7 +94,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--install-asr",
         action="store_true",
-        help="下载安装本地 SenseVoice 语音识别模型后退出",
+        help="下载安装指定的本地语音识别模型后退出（配合 --asr-model 使用）",
     )
     p.add_argument(
         "--install-rust-silk",
@@ -98,9 +138,11 @@ if __name__ == "__main__":
         p.error("--limit 必须是正整数。")
     if a.limit is not None and not a.export_all:
         p.error("--limit 只能配合 --all 使用。")
+    if a.split_chars < 0:
+        p.error("--split-chars 不能为负数。")
 
     if a.install_asr:
-        install_local_asr_model(progress=print)
+        install_local_asr_model(a.asr_model, progress=print)
         raise SystemExit(0)
     if a.install_rust_silk:
         install_rust_silk(progress=print)
@@ -122,6 +164,30 @@ if __name__ == "__main__":
                 )
             raise SystemExit(1)
         raise SystemExit(0)
+
+    if a.list_chats:
+        chats = list_available_chats(db_dir=a.db_dir, progress=print)
+        print(f"共发现 {len(chats)} 个可导出会话：")
+        for idx, c in enumerate(chats, 1):
+            kind = "群聊" if c["is_group"] else "私聊"
+            t = c.get("last_time_text") or "—"
+            print(f"{idx:3d}. [{kind}] {c['name']} ({c['username']})  最近：{t}")
+        raise SystemExit(0)
+
+    if a.merge_dir:
+        res = merge_chat_exports_dir(
+            a.merge_dir,
+            llm_compact=a.llm_compact or True,
+            split_chars=a.split_chars,
+        )
+        print(f"合并完成：{res['source_count']} 个批次 -> {res['message_count']} 条消息")
+        print("TXT:", res["txt"])
+        if res.get("compact_txt"):
+            print("精简版:", res["compact_txt"])
+        if res.get("chunk_files"):
+            print("切片:", len(res["chunk_files"]), "个文件")
+        raise SystemExit(0)
+
     if a.export_all:
         if a.name:
             print(f"注意：已指定 --all，忽略会话关键词“{a.name}”。")
@@ -138,6 +204,11 @@ if __name__ == "__main__":
             start_date=a.start_date,
             end_date=a.end_date,
             incremental=a.incremental,
+            asr_model=a.asr_model,
+            asr_hotwords=a.asr_hotwords,
+            retranscribe=a.retranscribe,
+            llm_compact=a.llm_compact,
+            split_chars=a.split_chars,
         )
         print(
             f"可可靠识别会话 {result['discovered_total']}，"
@@ -162,8 +233,8 @@ if __name__ == "__main__":
 
     if not a.name:
         p.error(
-            "请提供好友备注/昵称或群名；或用 --all 导出全部聊天；"
-            "或使用 --install-asr / --install-rust-silk / "
+            "请提供好友备注/昵称或群名；或用 --all / --list-chats / "
+            "--merge-dir / --install-asr / --install-rust-silk / "
             "--clear-sensitive-cache"
         )
 
@@ -180,6 +251,11 @@ if __name__ == "__main__":
         start_date=a.start_date,
         end_date=a.end_date,
         incremental=a.incremental,
+        asr_model=a.asr_model,
+        asr_hotwords=a.asr_hotwords,
+        retranscribe=a.retranscribe,
+        llm_compact=a.llm_compact,
+        split_chars=a.split_chars,
     )
     if result.get("no_new_messages"):
         print("没有新增消息，跳过本次增量导出。")
