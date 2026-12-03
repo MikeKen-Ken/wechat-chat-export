@@ -1,0 +1,384 @@
+# -*- coding: utf-8 -*-
+"""LLM-friendly compact formatting, token/char chunk splitting, and full+delta merge."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+
+from export_range import _safe_int
+
+
+def _parse_msg_timestamp(time_text: str) -> int | None:
+    text = (time_text or "").strip()
+    if len(text) < 19:
+        return None
+    try:
+        return int(datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").timestamp())
+    except ValueError:
+        return None
+
+
+def _compact_message_body(msg: dict) -> tuple[str, bool]:
+    """Return compact message text and whether it is eligible for consecutive merge."""
+    content = str(msg.get("content") or "").strip()
+    msg_type = str(msg.get("type") or "")
+    media = msg.get("media") if isinstance(msg.get("media"), dict) else None
+    transcript = str(msg.get("transcript") or (media or {}).get("transcript") or "").strip()
+
+    # Voice message: inline transcript directly so LLM reads speech without extra path noise.
+    if msg_type == "语音" or msg.get("type_code") == 34:
+        if transcript:
+            return f"[语音] {transcript}", False
+        return "[语音]", False
+
+    if media and media.get("kind") == "file" and media.get("name"):
+        if content.startswith("[文件]"):
+            return content, False
+        return f"[文件] {media['name']}", False
+
+    display = content or (f"[{msg_type}]" if msg_type else "[消息]")
+    is_plain_text = (
+        msg.get("type_code") in (1, None)
+        and msg_type == "文本"
+        and not display.startswith("[")
+        and "\n    ↳ " not in display
+    )
+    return display, is_plain_text
+
+
+def render_llm_compact_text(
+    parsed: list[dict],
+    is_group: bool,
+    target_name: str,
+    app_version: str = "",
+    scope_note: str | None = None,
+    merge_window_seconds: int = 120,
+) -> str:
+    """Render token-efficient TXT for LLMs: inline voice transcripts & merge short bursts."""
+    lines = [
+        f"WeChat Chat Export (LLM Compact){' v' + app_version if app_version else ''}",
+        f"会话类型：{'群聊' if is_group else '私聊'}",
+        f"会话名称：{target_name}",
+    ]
+    if scope_note:
+        lines.append(f"导出范围：{scope_note}")
+    lines.append(f"消息总数：{len(parsed)}")
+    lines.append("=" * 70)
+    lines.append("")
+
+    last_date = None
+    prev_sender = None
+    prev_ts = None
+    prev_plain = False
+    pending_bodies: list[str] = []
+    pending_header = ""
+
+    def flush_pending():
+        nonlocal pending_bodies, pending_header
+        if pending_header:
+            lines.append(f"{pending_header}{chr(10).join(pending_bodies)}")
+            pending_header = ""
+            pending_bodies = []
+
+    for msg in parsed:
+        time_text = str(msg.get("time") or "")
+        date = time_text[:10] if len(time_text) >= 10 else ""
+        if date and date != last_date:
+            flush_pending()
+            if last_date is not None:
+                lines.append("")
+            lines.append(f"========== {date} ==========")
+            lines.append("")
+            last_date = date
+            prev_sender = None
+            prev_ts = None
+            prev_plain = False
+
+        sender = str(msg.get("sender") or "未知")
+        body, is_plain = _compact_message_body(msg)
+        ts = _parse_msg_timestamp(time_text)
+
+        can_merge = (
+            is_plain
+            and prev_plain
+            and sender == prev_sender
+            and ts is not None
+            and prev_ts is not None
+            and 0 <= (ts - prev_ts) <= merge_window_seconds
+        )
+        if can_merge:
+            pending_bodies.append(body)
+            prev_ts = ts
+        else:
+            flush_pending()
+            hhmmss = time_text[11:19] if len(time_text) >= 19 else time_text
+            pending_header = f"{hhmmss} | {sender}："
+            pending_bodies = [body]
+            prev_sender = sender
+            prev_ts = ts
+            prev_plain = is_plain
+
+    flush_pending()
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_llm_compact_txt(
+    parsed: list[dict],
+    path: Path,
+    is_group: bool,
+    target_name: str,
+    app_version: str = "",
+    scope_note: str | None = None,
+) -> Path:
+    text = render_llm_compact_text(
+        parsed,
+        is_group=is_group,
+        target_name=target_name,
+        app_version=app_version,
+        scope_note=scope_note,
+    )
+    path.write_text(text, encoding="utf-8-sig", newline="\n")
+    return path
+
+
+def split_text_by_date_chunks(
+    text_path: Path,
+    max_chars: int,
+) -> list[Path]:
+    """Split an exported TXT file into <= max_chars chunks along date/line boundaries."""
+    if not max_chars or max_chars <= 0:
+        return []
+    text_path = Path(text_path)
+    full_text = text_path.read_text(encoding="utf-8-sig")
+    if len(full_text) <= max_chars:
+        return []
+
+    sep = "=" * 70
+    header = ""
+    body = full_text
+    idx = full_text.find(sep)
+    if idx != -1:
+        end_sep = idx + len(sep)
+        header = full_text[:end_sep].rstrip() + "\n\n"
+        body = full_text[end_sep:].lstrip("\r\n")
+
+    # Split body into date sections first; if a single day exceeds max_chars, split by lines.
+    blocks: list[str] = []
+    current_lines: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if line.startswith("========== ") and current_lines:
+            blocks.append("".join(current_lines))
+            current_lines = [line]
+        else:
+            current_lines.append(line)
+    if current_lines:
+        blocks.append("".join(current_lines))
+
+    normalized_blocks: list[str] = []
+    budget = max(1000, int(max_chars) - len(header) - 80)
+    for blk in blocks:
+        if len(blk) <= budget:
+            normalized_blocks.append(blk)
+            continue
+        sub_buf: list[str] = []
+        sub_len = 0
+        for line in blk.splitlines(keepends=True):
+            if sub_buf and sub_len + len(line) > budget:
+                normalized_blocks.append("".join(sub_buf))
+                sub_buf = [line]
+                sub_len = len(line)
+            else:
+                sub_buf.append(line)
+                sub_len += len(line)
+        if sub_buf:
+            normalized_blocks.append("".join(sub_buf))
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for blk in normalized_blocks:
+        if cur and cur_len + len(blk) > budget:
+            chunks.append("".join(cur).strip("\r\n"))
+            cur = [blk]
+            cur_len = len(blk)
+        else:
+            cur.append(blk)
+            cur_len += len(blk)
+    if cur:
+        chunks.append("".join(cur).strip("\r\n"))
+
+    # Remove stale parts from previous runs with the same stem.
+    stem = text_path.stem
+    for stale in text_path.parent.glob(f"{stem}_part*.txt"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+    out_paths: list[Path] = []
+    total = len(chunks)
+    for i, chunk in enumerate(chunks, 1):
+        part_path = text_path.parent / f"{stem}_part{i:02d}.txt"
+        part_header = f"{header}[Part {i}/{total}]\n\n" if header else f"[Part {i}/{total}]\n\n"
+        part_path.write_text(part_header + chunk + "\n", encoding="utf-8-sig", newline="\n")
+        out_paths.append(part_path)
+    return out_paths
+
+
+def _msg_dedup_key(msg: dict) -> tuple:
+    server_id = msg.get("server_id")
+    if isinstance(server_id, dict):
+        srv = json.dumps(server_id, sort_keys=True)
+    elif server_id not in (None, "", 0):
+        srv = str(server_id)
+    else:
+        srv = ""
+    return (
+        _safe_int(msg.get("sort_seq")),
+        _safe_int(msg.get("local_id")),
+        srv,
+        str(msg.get("source_db") or ""),
+    )
+
+
+def _msg_sort_key(msg: dict) -> tuple:
+    return (
+        _safe_int(msg.get("sort_seq")),
+        _safe_int(msg.get("local_id")),
+        str(msg.get("time") or ""),
+    )
+
+
+def _retarget_media_paths(msg: dict, src_dir: Path, base_dir: Path) -> dict:
+    """Copy msg dict and rewrite relative media paths so they resolve from base_dir."""
+    out = dict(msg)
+    media = msg.get("media")
+    if not isinstance(media, dict):
+        return out
+    media_copy = dict(media)
+    if src_dir.resolve() != base_dir.resolve():
+        for key in ("path", "silk_path"):
+            val = media_copy.get(key)
+            if not val:
+                continue
+            try:
+                abs_path = (src_dir / Path(val)).resolve()
+                media_copy[key] = os.path.relpath(abs_path, base_dir.resolve()).replace("\\", "/")
+            except Exception:
+                pass
+    out["media"] = media_copy
+    return out
+
+
+def merge_chat_exports(
+    base_chat_dir: Path,
+    *,
+    llm_compact: bool = True,
+    split_chars: int = 0,
+    write_txt_fn=None,
+    write_md_fn=None,
+    app_version: str = "",
+) -> dict:
+    """Merge chat_full_parsed.json and all delta_*/chat_delta_parsed.json into chat_merged_*."""
+    base_dir = Path(base_chat_dir)
+    if not base_dir.is_dir():
+        raise ValueError(f"会话导出目录不存在：{base_dir}")
+
+    sources: list[Path] = []
+    full_json = base_dir / "chat_full_parsed.json"
+    if full_json.is_file():
+        sources.append(full_json)
+    for delta_dir in sorted(base_dir.glob("delta_*")):
+        if delta_dir.is_dir():
+            cand = delta_dir / "chat_delta_parsed.json"
+            if cand.is_file():
+                sources.append(cand)
+
+    if not sources:
+        raise ValueError(
+            f"在 {base_dir} 下未找到 chat_full_parsed.json 或 delta_*/chat_delta_parsed.json。"
+        )
+
+    merged_map: dict[tuple, dict] = {}
+    chat_name = base_dir.name
+    is_group = False
+    version = app_version
+
+    for src_json in sources:
+        data = json.loads(src_json.read_text(encoding="utf-8-sig"))
+        chat_name = data.get("chat_name") or chat_name
+        is_group = data.get("chat_type") == "group" or is_group
+        if not version:
+            version = str(data.get("exporter_version") or "")
+        for msg in data.get("messages") or []:
+            fixed = _retarget_media_paths(msg, src_json.parent, base_dir)
+            key = _msg_dedup_key(fixed)
+            # Later delta exports overwrite earlier entries with richer transcripts if present.
+            merged_map[key] = fixed
+
+    merged_msgs = sorted(merged_map.values(), key=_msg_sort_key)
+    scope_note = f"合并全量与增量（共 {len(sources)} 个批次）"
+
+    txt_path = base_dir / "chat_merged_for_llm.txt"
+    md_path = base_dir / "chat_merged_for_llm.md"
+    json_path = base_dir / "chat_merged_parsed.json"
+
+    if write_txt_fn is not None:
+        write_txt_fn(merged_msgs, txt_path, is_group, chat_name, scope_note=scope_note)
+    else:
+        write_llm_compact_txt(
+            merged_msgs, txt_path, is_group, chat_name, app_version=version, scope_note=scope_note
+        )
+    if write_md_fn is not None:
+        write_md_fn(merged_msgs, md_path, is_group, chat_name, scope_note=scope_note)
+
+    compact_path = None
+    if llm_compact:
+        compact_path = base_dir / "chat_merged_for_llm_compact.txt"
+        write_llm_compact_txt(
+            merged_msgs,
+            compact_path,
+            is_group,
+            chat_name,
+            app_version=version,
+            scope_note=scope_note,
+        )
+
+    chunk_paths: list[Path] = []
+    if split_chars and split_chars > 0:
+        chunk_target = compact_path or txt_path
+        chunk_paths = split_text_by_date_chunks(chunk_target, split_chars)
+
+    json_path.write_text(
+        json.dumps(
+            {
+                "exporter_version": version,
+                "chat_type": "group" if is_group else "private",
+                "chat_name": chat_name,
+                "export_mode": "merged",
+                "scope_label": scope_note,
+                "source_files": [str(p.relative_to(base_dir)) for p in sources],
+                "message_count": len(merged_msgs),
+                "messages": merged_msgs,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8-sig",
+    )
+
+    return {
+        "chat_name": chat_name,
+        "is_group": is_group,
+        "source_count": len(sources),
+        "message_count": len(merged_msgs),
+        "output_dir": str(base_dir.resolve()),
+        "txt": str(txt_path.resolve()),
+        "md": str(md_path.resolve()) if md_path.exists() else None,
+        "compact_txt": str(compact_path.resolve()) if compact_path else None,
+        "chunk_files": [str(p.resolve()) for p in chunk_paths],
+        "json": str(json_path.resolve()),
+    }

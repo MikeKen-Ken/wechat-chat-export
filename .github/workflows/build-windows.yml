@@ -9,10 +9,13 @@ on:
       - ".github/workflows/build-windows.yml"
       - ".github/dependabot.yml"
       - "app.py"
+      - "app_config.py"
       - "app_range_ui.py"
+      - "asr_engine.py"
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
+      - "llm_formatter.py"
       - "preview.py"
       - "wechat_data_dirs.py"
       - "tests/**"
@@ -27,10 +30,13 @@ on:
       - ".github/workflows/build-windows.yml"
       - ".github/dependabot.yml"
       - "app.py"
+      - "app_config.py"
       - "app_range_ui.py"
+      - "asr_engine.py"
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
+      - "llm_formatter.py"
       - "preview.py"
       - "wechat_data_dirs.py"
       - "tests/**"
@@ -146,7 +152,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile app.py app_range_ui.py cli.py export_range.py exporter_core.py preview.py wechat_data_dirs.py
+          python -m py_compile app.py app_config.py app_range_ui.py asr_engine.py cli.py export_range.py exporter_core.py llm_formatter.py preview.py wechat_data_dirs.py
 
       - name: Unit tests
         shell: pwsh
@@ -164,7 +170,7 @@ jobs:
             --name "WeChat-Chat-Export-for-LLM" `
             --icon "assets/app.ico" `
             --collect-all wechatauto `
-            --collect-all winsdk `
+            --collect-all winrt `
             --collect-all uiautomation `
             --collect-all comtypes `
             --collect-all imageio_ffmpeg `
