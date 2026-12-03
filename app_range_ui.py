@@ -80,6 +80,11 @@ class ExportScopePanel(ttk.Frame):
         )
         self.hint_label.grid(row=2, column=0, sticky="w", pady=(4, 0))
 
+        self._incremental_custom_hint: str | None = None
+        self._sync_state()
+
+    def set_incremental_hint(self, hint: str | None):
+        self._incremental_custom_hint = (hint or "").strip() or None
         self._sync_state()
 
     def _sync_state(self):
@@ -87,7 +92,10 @@ class ExportScopePanel(ttk.Frame):
         entry_state = "normal" if mode == "range" else "disabled"
         self.start_entry.configure(state=entry_state)
         self.end_entry.configure(state=entry_state)
-        self.hint_label.configure(text=_MODE_HINTS.get(mode, ""))
+        if mode == "incremental" and self._incremental_custom_hint:
+            self.hint_label.configure(text=self._incremental_custom_hint, foreground="#1d4ed8")
+        else:
+            self.hint_label.configure(text=_MODE_HINTS.get(mode, ""), foreground="#6b7280")
 
     def _apply_preset(self, preset: str):
         start_str, end_str = compute_preset_dates(preset)

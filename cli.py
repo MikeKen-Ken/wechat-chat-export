@@ -59,7 +59,7 @@ if __name__ == "__main__":
         "--split-chars",
         type=int,
         default=0,
-        help="按最大字符数沿日期边界切分输出 *_part01.txt（0 表示不切分）",
+        help="长记录自动分段（>0 按最大字符数沿日期分段，-1 按自然月分段，0 不分段）",
     )
     p.add_argument(
         "--media",
@@ -138,8 +138,8 @@ if __name__ == "__main__":
         p.error("--limit 必须是正整数。")
     if a.limit is not None and not a.export_all:
         p.error("--limit 只能配合 --all 使用。")
-    if a.split_chars < 0:
-        p.error("--split-chars 不能为负数。")
+    if a.split_chars < -1:
+        p.error("--split-chars 不能小于 -1（-1 表示按月分段，0 表示不分段）。")
 
     if a.install_asr:
         install_local_asr_model(a.asr_model, progress=print)

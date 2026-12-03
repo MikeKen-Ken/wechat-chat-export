@@ -12,8 +12,9 @@ from tkinter import filedialog, messagebox, ttk
 
 import psutil
 
-from app_config import load_settings, save_settings
+from app_config import load_settings, record_recent_chat, save_settings
 from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL, normalize_model_id
+from export_range import estimate_incremental_window, list_export_history
 from exporter_core import (
     ExportCancelledError,
     clear_current_sensitive_cache,
@@ -35,10 +36,10 @@ APP_TITLE = "微信聊天导出给大模型"
 WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe"}
 
 SPLIT_CHAR_CHOICES = [
-    ("不分段", 0),
-    ("每5万字一段", 50000),
+    ("每5万字一段（推荐·AI用）", 50000),
     ("每10万字一段", 100000),
-    ("每20万字一段", 200000),
+    ("按自然月分段", -1),
+    ("不分段", 0),
 ]
 
 
@@ -221,6 +222,156 @@ class _ChatPickerDialog(tk.Toplevel):
             self.destroy()
 
 
+class _ExportHistoryDialog(tk.Toplevel):
+    """Modal browser for historical exports, incremental ranges, and quick AI actions."""
+
+    def __init__(self, parent, records: list[dict], on_preview, on_open_path):
+        super().__init__(parent)
+        self.title("历史导出记录")
+        self.geometry("920x500")
+        self.minsize(740, 380)
+        self.transient(parent)
+        self.grab_set()
+
+        self.all_records = records
+        self.filtered: list[dict] = list(records)
+        self.selected_for_incremental: dict | None = None
+        self._on_preview = on_preview
+        self._on_open_path = on_open_path
+
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        top = ttk.Frame(self, padding=(12, 12, 12, 6))
+        top.grid(row=0, column=0, sticky="ew")
+        top.grid_columnconfigure(1, weight=1)
+        ttk.Label(top, text="搜索记录：").grid(row=0, column=0, sticky="w")
+        self.query_var = tk.StringVar()
+        self.query_var.trace_add("write", lambda *_: self._refresh())
+        q_entry = ttk.Entry(top, textvariable=self.query_var)
+        q_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        body = ttk.Frame(self, padding=(12, 0, 12, 8))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+
+        cols = ("name", "kind", "count", "last_time", "est_range", "updated_at")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("name", text="好友 / 群聊")
+        self.tree.heading("kind", text="类型")
+        self.tree.heading("count", text="已导出条数")
+        self.tree.heading("last_time", text="已导至时间")
+        self.tree.heading("est_range", text="「仅导出新增」预计范围")
+        self.tree.heading("updated_at", text="上次操作")
+        self.tree.column("name", width=160, anchor="w")
+        self.tree.column("kind", width=55, anchor="center")
+        self.tree.column("count", width=90, anchor="e")
+        self.tree.column("last_time", width=145, anchor="center")
+        self.tree.column("est_range", width=230, anchor="w")
+        self.tree.column("updated_at", width=145, anchor="center")
+
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<Double-1>", lambda _e: self._choose_incremental())
+
+        btns = ttk.Frame(self, padding=(12, 4, 12, 12))
+        btns.grid(row=2, column=0, sticky="ew")
+        btns.grid_columnconfigure(0, weight=1)
+        self.count_lbl = ttk.Label(btns, text="", foreground="#6b7280")
+        self.count_lbl.grid(row=0, column=0, sticky="w")
+        ttk.Button(btns, text="打开 AI 精简版", command=self._open_ai_file).grid(row=0, column=1, padx=(0, 6))
+        ttk.Button(btns, text="预览聊天", command=self._preview).grid(row=0, column=2, padx=(0, 6))
+        ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental).grid(row=0, column=4, padx=(0, 6))
+        ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=5)
+
+        self._refresh()
+        if self.filtered:
+            self.tree.selection_set("0")
+        q_entry.focus_set()
+
+    def _refresh(self):
+        q = self.query_var.get().strip().casefold()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        if q:
+            self.filtered = [
+                r for r in self.all_records
+                if q in str(r.get("chat_name") or "").casefold()
+                or q in str(r.get("username") or "").casefold()
+            ]
+        else:
+            self.filtered = list(self.all_records)
+
+        for idx, rec in enumerate(self.filtered):
+            est = estimate_incremental_window(rec)
+            cnt = rec.get("message_count")
+            cnt_str = f"{cnt:,}" if isinstance(cnt, int) else "—"
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    rec.get("chat_name") or rec.get("username") or "未知",
+                    "群聊" if rec.get("is_group") else "私聊",
+                    cnt_str,
+                    rec.get("last_time_text") or "—",
+                    est["range_short"],
+                    rec.get("updated_at") or "—",
+                ),
+            )
+        self.count_lbl.configure(text=f"共 {len(self.filtered)}/{len(self.all_records)} 条历史记录（双击条目可直接续导新增）")
+
+    def _current(self) -> dict | None:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        idx = int(sel[0])
+        if 0 <= idx < len(self.filtered):
+            return self.filtered[idx]
+        return None
+
+    def _choose_incremental(self):
+        rec = self._current()
+        if rec is None:
+            return
+        self.selected_for_incremental = rec
+        self.destroy()
+
+    def _open_ai_file(self):
+        rec = self._current()
+        if not rec:
+            return
+        target = rec.get("ai_index_path") or rec.get("compact_txt_path") or rec.get("txt_path")
+        if target and Path(target).is_file():
+            self._on_open_path(Path(target))
+        else:
+            messagebox.showinfo("历史导出记录", "该会话目录下暂未找到导出的 TXT/索引文件。", parent=self)
+
+    def _preview(self):
+        rec = self._current()
+        if not rec:
+            return
+        jp = rec.get("json_path")
+        if jp and Path(jp).is_file():
+            self._on_preview(jp)
+        else:
+            messagebox.showinfo("历史导出记录", "该会话目录下暂未找到 chat_full_parsed.json。", parent=self)
+
+    def _open_dir(self):
+        rec = self._current()
+        if not rec:
+            return
+        cdir = rec.get("chat_dir")
+        if cdir and Path(cdir).is_dir():
+            self._on_open_path(Path(cdir))
+        else:
+            messagebox.showinfo("历史导出记录", "该会话文件夹不存在或已被移动。", parent=self)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -250,7 +401,7 @@ class App(tk.Tk):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
         pad.grid_columnconfigure(0, weight=1)
-        pad.grid_rowconfigure(13, weight=1)
+        pad.grid_rowconfigure(14, weight=1)
 
         ttk.Label(
             pad,
@@ -258,17 +409,18 @@ class App(tk.Tk):
             font=("Microsoft YaHei UI", 16, "bold"),
         ).grid(row=0, column=0, sticky="w")
 
-        tk.Label(
+        self.wechat_status_lbl = tk.Label(
             pad,
-            text="⚠ 使用前请先登录 Windows 微信，并保持微信在后台运行。",
+            text="正在检测 Windows 微信运行状态…",
             fg="#b45309",
             font=("Microsoft YaHei UI", 10, "bold"),
-        ).grid(row=1, column=0, sticky="w", pady=(8, 2))
+        )
+        self.wechat_status_lbl.grid(row=1, column=0, sticky="w", pady=(8, 2))
 
         ttk.Label(
             pad,
-            text="支持私聊与群聊。可手动输入备注/昵称/群名，或点击“选择会话…”精确挑选。",
-        ).grid(row=2, column=0, sticky="w", pady=(2, 12))
+            text="支持私聊与群聊。可下拉快速选择历史好友，或点“选择会话…”/“导出记录…”挑选。",
+        ).grid(row=2, column=0, sticky="w", pady=(2, 10))
 
         row = ttk.Frame(pad)
         row.grid(row=3, column=0, sticky="ew")
@@ -277,9 +429,14 @@ class App(tk.Tk):
         ttk.Label(row, text="好友 / 群聊：").grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar(value=self._settings.get("last_chat_name") or "")
         self.name_var.trace_add("write", self._on_name_edited)
-        self.entry = ttk.Entry(row, textvariable=self.name_var)
+        self.entry = ttk.Combobox(row, textvariable=self.name_var)
         self.entry.grid(row=0, column=1, sticky="ew", padx=(8, 6))
         self.entry.bind("<Return>", lambda e: self.start_export())
+        self.entry.bind("<<ComboboxSelected>>", self._on_recent_combo_selected)
+        _ToolTip(
+            self.entry,
+            "可直接输入好友备注/昵称/群名，或点右侧下拉箭头快速选择曾经选过或导出过的人。",
+        )
 
         self.pick_chat_btn = ttk.Button(
             row,
@@ -288,30 +445,49 @@ class App(tk.Tk):
         )
         self.pick_chat_btn.grid(row=0, column=2, padx=(0, 6))
 
+        self.history_btn = ttk.Button(
+            row,
+            text="导出记录…",
+            command=self.open_export_history,
+        )
+        self.history_btn.grid(row=0, column=3, padx=(0, 6))
+        _ToolTip(
+            self.history_btn,
+            "查看所有已导出过的聊天、条数和上次导到的日期，双击即可续导新增消息。",
+        )
+
         self.export_btn = ttk.Button(row, text="开始导出", command=self.start_export)
-        self.export_btn.grid(row=0, column=3)
+        self.export_btn.grid(row=0, column=4)
 
         self.export_all_btn = ttk.Button(
             row,
             text="导出全部聊天",
             command=self.start_export_all,
         )
-        self.export_all_btn.grid(row=0, column=4, padx=(6, 0))
+        self.export_all_btn.grid(row=0, column=5, padx=(6, 0))
+
+        self.history_status_label = ttk.Label(
+            pad,
+            text="历史记录：正在检查…",
+            foreground="#4b5563",
+        )
+        self.history_status_label.grid(row=4, column=0, sticky="w", pady=(4, 6))
 
         outrow = ttk.Frame(pad)
-        outrow.grid(row=4, column=0, sticky="ew", pady=(10, 8))
+        outrow.grid(row=5, column=0, sticky="ew", pady=(4, 8))
         outrow.grid_columnconfigure(1, weight=1)
 
         ttk.Label(outrow, text="输出目录：").grid(row=0, column=0, sticky="w")
         default_out = self._settings.get("out_dir") or str(app_dir() / "exports")
         self.out_var = tk.StringVar(value=default_out)
+        self.out_var.trace_add("write", lambda *_: self._schedule_history_refresh())
         ttk.Entry(outrow, textvariable=self.out_var).grid(
             row=0, column=1, sticky="ew", padx=(8, 8)
         )
         ttk.Button(outrow, text="选择", command=self.choose_out).grid(row=0, column=2)
 
         dbrow = ttk.Frame(pad)
-        dbrow.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+        dbrow.grid(row=6, column=0, sticky="ew", pady=(0, 8))
         dbrow.grid_columnconfigure(1, weight=1)
 
         ttk.Label(dbrow, text="微信数据目录：").grid(row=0, column=0, sticky="w")
@@ -329,10 +505,10 @@ class App(tk.Tk):
         ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(2, 0))
 
         self.scope_panel = ExportScopePanel(pad)
-        self.scope_panel.grid(row=6, column=0, sticky="ew", pady=(0, 8))
+        self.scope_panel.grid(row=7, column=0, sticky="ew", pady=(0, 8))
 
         media_row = ttk.Frame(pad)
-        media_row.grid(row=7, column=0, sticky="ew", pady=(2, 2))
+        media_row.grid(row=8, column=0, sticky="ew", pady=(2, 2))
         ttk.Label(media_row, text="附带导出：").pack(side="left")
 
         self.images_var = tk.BooleanVar(value=bool(self._settings.get("images", True)))
@@ -367,7 +543,7 @@ class App(tk.Tk):
         )
 
         asr_row = ttk.Frame(pad)
-        asr_row.grid(row=8, column=0, sticky="ew", pady=(6, 2))
+        asr_row.grid(row=9, column=0, sticky="ew", pady=(6, 2))
         asr_row.grid_columnconfigure(3, weight=1)
         ttk.Label(asr_row, text="识别模型：").grid(row=0, column=0, sticky="w")
         self._asr_id_by_label = {
@@ -415,7 +591,7 @@ class App(tk.Tk):
         )
 
         llm_row = ttk.Frame(pad)
-        llm_row.grid(row=9, column=0, sticky="ew", pady=(4, 2))
+        llm_row.grid(row=10, column=0, sticky="ew", pady=(4, 2))
         ttk.Label(llm_row, text="AI 阅读优化：").pack(side="left")
         self.llm_compact_var = tk.BooleanVar(value=bool(self._settings.get("llm_compact", True)))
         compact_cb = ttk.Checkbutton(
@@ -433,10 +609,10 @@ class App(tk.Tk):
         split_lbl = ttk.Label(llm_row, text="长记录自动分段：")
         split_lbl.pack(side="left")
         self._split_by_label = {label: val for label, val in SPLIT_CHAR_CHOICES}
-        saved_split = int(self._settings.get("split_chars") or 0)
+        saved_split = int(self._settings.get("split_chars") if self._settings.get("split_chars") is not None else 50000)
         init_split_label = next(
             (label for label, val in SPLIT_CHAR_CHOICES if val == saved_split),
-            "不分段",
+            SPLIT_CHAR_CHOICES[0][0],
         )
         self.split_label_var = tk.StringVar(value=init_split_label)
         self.split_combo = ttk.Combobox(
@@ -444,12 +620,12 @@ class App(tk.Tk):
             textvariable=self.split_label_var,
             values=[label for label, _ in SPLIT_CHAR_CHOICES],
             state="readonly",
-            width=12,
+            width=22,
         )
         self.split_combo.pack(side="left", padx=(4, 0))
         split_tip = (
-            "如果几十万字的聊天一次塞不进 AI 对话框，选“每5万字一段”会按整天自动拆成 part01、part02… 多个文件。\n"
-            "日常聊天不长的话，保持“不分段”即可。"
+            "聊几个月的长记录容易超出 AI 上下文上限：默认“每5万字一段”会在 ai_parts/ 下按整天日期拆成多个文件并附带目录索引，\n"
+            "如果记录短于 5 万字则不会多拆文件；也可按自然月拆分或选不分段。"
         )
         _ToolTip(split_lbl, split_tip)
         _ToolTip(self.split_combo, split_tip)
@@ -458,12 +634,12 @@ class App(tk.Tk):
             pad,
             text="提示：把鼠标停在选项上可查看说明；「仅导出新增」会直接追加更新原聊天文件，不新建文件夹。",
             foreground="#6b7280",
-        ).grid(row=10, column=0, sticky="w", pady=(2, 2))
+        ).grid(row=11, column=0, sticky="w", pady=(2, 2))
 
-        ttk.Separator(pad).grid(row=11, column=0, sticky="ew", pady=8)
+        ttk.Separator(pad).grid(row=12, column=0, sticky="ew", pady=8)
 
         self.progress_bar = ttk.Progressbar(pad, mode="determinate", maximum=100)
-        self.progress_bar.grid(row=12, column=0, sticky="ew", pady=(0, 6))
+        self.progress_bar.grid(row=13, column=0, sticky="ew", pady=(0, 6))
 
         self.status = tk.Text(
             pad,
@@ -471,18 +647,37 @@ class App(tk.Tk):
             wrap="word",
             state="disabled",
         )
-        self.status.grid(row=13, column=0, sticky="nsew")
+        self.status.grid(row=14, column=0, sticky="nsew")
 
         bottom = ttk.Frame(pad)
-        bottom.grid(row=14, column=0, sticky="ew", pady=(10, 0))
+        bottom.grid(row=15, column=0, sticky="ew", pady=(10, 0))
         bottom.grid_columnconfigure(0, weight=1)
 
+        left_btns = ttk.Frame(bottom)
+        left_btns.grid(row=0, column=0, sticky="w")
+
         self.help_btn = ttk.Button(
-            bottom,
+            left_btns,
             text="功能说明",
             command=self.show_feature_help,
         )
-        self.help_btn.grid(row=0, column=0, sticky="w")
+        self.help_btn.pack(side="left", padx=(0, 6))
+
+        self.open_ai_btn = ttk.Button(
+            left_btns,
+            text="打开 AI 精简版",
+            command=self.open_ai_file,
+            state="disabled",
+        )
+        self.open_ai_btn.pack(side="left", padx=(0, 6))
+
+        self.copy_ai_btn = ttk.Button(
+            left_btns,
+            text="复制 AI 路径",
+            command=self.copy_ai_path,
+            state="disabled",
+        )
+        self.copy_ai_btn.pack(side="left")
 
         self.cancel_btn = ttk.Button(
             bottom,
@@ -490,7 +685,7 @@ class App(tk.Tk):
             command=self.cancel_export,
             state="disabled",
         )
-        self.cancel_btn.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.cancel_btn.grid(row=0, column=1, sticky="e", padx=(0, 6))
 
         self.clear_cache_btn = ttk.Button(
             bottom,
@@ -498,7 +693,7 @@ class App(tk.Tk):
             command=self.clear_sensitive_cache_ui,
         )
         self.clear_cache_btn.grid(
-            row=0, column=2, sticky="e", padx=(0, 8)
+            row=0, column=2, sticky="e", padx=(0, 6)
         )
 
         self.merge_btn = ttk.Button(
@@ -506,7 +701,7 @@ class App(tk.Tk):
             text="合并历史与增量",
             command=self.merge_existing_chat,
         )
-        self.merge_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
+        self.merge_btn.grid(row=0, column=3, sticky="e", padx=(0, 6))
 
         self.existing_preview_btn = ttk.Button(
             bottom,
@@ -514,7 +709,7 @@ class App(tk.Tk):
             command=self.open_existing_preview,
         )
         self.existing_preview_btn.grid(
-            row=0, column=4, sticky="e", padx=(0, 8)
+            row=0, column=4, sticky="e", padx=(0, 6)
         )
         self.preview_btn = ttk.Button(
             bottom,
@@ -522,7 +717,7 @@ class App(tk.Tk):
             command=self.open_preview,
             state="disabled",
         )
-        self.preview_btn.grid(row=0, column=5, sticky="e", padx=(0, 8))
+        self.preview_btn.grid(row=0, column=5, sticky="e", padx=(0, 6))
 
         self.open_btn = ttk.Button(
             bottom,
@@ -547,26 +742,172 @@ class App(tk.Tk):
                 "可在确认没有导出任务运行后使用‘清除敏感缓存’重试。"
             )
 
+        self._recent_chats = list(self._settings.get("recent_chats") or [])
+        self._history_records: list[dict] = []
+        self._history_by_name: dict[str, dict] = {}
+        self._recent_by_name: dict[str, dict] = {}
+        self._history_refresh_job = None
+
         self._sync_asr_controls()
+        self._refresh_history_and_combo()
+        self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.entry.focus_set()
         self.after(100, self.poll_queue)
+        self.after(5000, self._poll_wechat_status)
 
     def _selected_asr_model_id(self) -> str:
         label = self.asr_model_label_var.get()
         return self._asr_id_by_label.get(label, DEFAULT_ASR_MODEL)
 
     def _selected_split_chars(self) -> int:
-        return int(self._split_by_label.get(self.split_label_var.get(), 0))
+        val = self._split_by_label.get(self.split_label_var.get(), 50000)
+        return int(val)
 
     def _sync_asr_controls(self):
         mid = self._selected_asr_model_id()
         supports_hw = ASR_MODELS[mid]["supports_hotwords"]
         self.hotwords_entry.configure(state="normal" if supports_hw else "disabled")
 
+    def _refresh_wechat_status(self):
+        try:
+            running = is_wechat_running()
+        except Exception:
+            running = False
+        if running:
+            self.wechat_status_lbl.configure(
+                text="● 已检测到 Windows 微信正在运行，随时可以导出。",
+                fg="#15803d",
+            )
+        else:
+            self.wechat_status_lbl.configure(
+                text="⚠ 未检测到正在运行的 Windows 微信：请先登录并保持微信在后台运行。",
+                fg="#b45309",
+            )
+
+    def _poll_wechat_status(self):
+        self._refresh_wechat_status()
+        self.after(5000, self._poll_wechat_status)
+
+    def _schedule_history_refresh(self):
+        if self._history_refresh_job is not None:
+            try:
+                self.after_cancel(self._history_refresh_job)
+            except Exception:
+                pass
+        self._history_refresh_job = self.after(150, self._refresh_history_and_combo)
+
+    def _current_history_record(self) -> dict | None:
+        name = self.name_var.get().strip()
+        if not name:
+            return None
+        return self._history_by_name.get(name.casefold())
+
+    def _resolve_current_ai_target(self) -> Path | None:
+        rec = self._current_history_record()
+        if rec:
+            for k in ("ai_index_path", "compact_txt_path", "txt_path"):
+                p = rec.get(k)
+                if p and Path(p).is_file():
+                    return Path(p)
+        if self.last_result:
+            chunks = self.last_result.get("chunk_files") or []
+            if chunks:
+                idx_p = Path(chunks[0]).parent / "00_索引_发给AI先看这个.md"
+                if idx_p.is_file():
+                    return idx_p
+            for k in ("compact_txt", "txt"):
+                p = self.last_result.get(k)
+                if p and Path(p).is_file():
+                    return Path(p)
+        return None
+
+    def _refresh_history_and_combo(self):
+        self._history_refresh_job = None
+        out_root = Path(self.out_var.get().strip() or str(app_dir() / "exports"))
+        records = list_export_history(out_root)
+        self._history_records = records
+        self._history_by_name = {}
+        for rec in records:
+            cname = str(rec.get("chat_name") or "").strip()
+            if cname:
+                self._history_by_name.setdefault(cname.casefold(), rec)
+
+        self._recent_by_name = {}
+        combo_values: list[str] = []
+        seen: set[str] = set()
+        for item in self._recent_chats:
+            n = str(item.get("name") or "").strip()
+            if not n:
+                continue
+            self._recent_by_name.setdefault(n.casefold(), item)
+            if n.casefold() not in seen:
+                seen.add(n.casefold())
+                combo_values.append(n)
+        for rec in records:
+            n = str(rec.get("chat_name") or "").strip()
+            if n and n.casefold() not in seen:
+                seen.add(n.casefold())
+                combo_values.append(n)
+        self.entry.configure(values=combo_values)
+        self._update_current_history_banner()
+
+    def _update_current_history_banner(self):
+        name = self.name_var.get().strip()
+        if not name:
+            self.history_status_label.configure(
+                text=f"历史记录：当前目录共 {len(self._history_records)} 条导出记录（下拉“好友/群聊”或点“导出记录…”可快速选择）。",
+                foreground="#4b5563",
+            )
+            self.scope_panel.set_incremental_hint(None)
+        else:
+            rec = self._current_history_record()
+            est = estimate_incremental_window(rec)
+            if est["has_history"]:
+                self.history_status_label.configure(
+                    text=f"历史记录：{est['summary_text']} ｜ 「仅导出新增」预计：{est['range_short']}",
+                    foreground="#1d4ed8",
+                )
+            else:
+                self.history_status_label.configure(
+                    text=f"历史记录：尚未导出过“{name}”（首次将导出全部记录并建立增量断点）",
+                    foreground="#6b7280",
+                )
+            self.scope_panel.set_incremental_hint(est["incremental_hint"])
+
+        ai_target = self._resolve_current_ai_target()
+        ai_state = "normal" if ai_target is not None else "disabled"
+        self.open_ai_btn.configure(state=ai_state)
+        self.copy_ai_btn.configure(state=ai_state)
+
+    def _on_recent_combo_selected(self, _event=None):
+        name = self.name_var.get().strip()
+        key = name.casefold()
+        rec = self._history_by_name.get(key)
+        recent = self._recent_by_name.get(key)
+        if recent and recent.get("username"):
+            self.selected_contact = dict(recent)
+        elif rec and rec.get("username"):
+            self.selected_contact = {
+                "name": rec.get("chat_name") or name,
+                "username": rec["username"],
+                "is_group": bool(rec.get("is_group")),
+            }
+        self._update_current_history_banner()
+
     def _on_name_edited(self, *_args):
         if not self._suppress_name_reset:
             self.selected_contact = None
+        self._update_current_history_banner()
+
+    def _remember_chat(self, name: str, username: str = "", is_group: bool = False):
+        self._recent_chats = record_recent_chat(
+            self._recent_chats,
+            name=name,
+            username=username,
+            is_group=is_group,
+        )
+        self._save_current_settings()
 
     def _save_current_settings(self):
         try:
@@ -584,6 +925,7 @@ class App(tk.Tk):
                 "retranscribe": self.retranscribe_var.get(),
                 "llm_compact": self.llm_compact_var.get(),
                 "split_chars": self._selected_split_chars(),
+                "recent_chats": self._recent_chats,
             })
         except Exception:
             pass
@@ -598,19 +940,90 @@ class App(tk.Tk):
         if self.transcribe_var.get():
             self.voices_var.set(True)
 
+    def _open_local_path(self, path: Path):
+        if not path.exists():
+            messagebox.showwarning(APP_TITLE, f"路径不存在：\n{path}", parent=self)
+            return
+        try:
+            os.startfile(str(path))
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"无法打开：\n{exc}", parent=self)
+
+    def open_ai_file(self):
+        target = self._resolve_current_ai_target()
+        if target is None:
+            messagebox.showinfo(APP_TITLE, "当前还没有可打开的 AI 精简版/导出文件。", parent=self)
+            return
+        self._open_local_path(target)
+
+    def copy_ai_path(self):
+        target = self._resolve_current_ai_target()
+        if target is None:
+            messagebox.showinfo(APP_TITLE, "当前还没有可复制的 AI 精简版/导出路径。", parent=self)
+            return
+        # Prefer folder when ai_parts index exists so user can drag files easily, or copy exact file path.
+        path_str = str(target)
+        self.clipboard_clear()
+        self.clipboard_append(path_str)
+        self.update()
+        self.log(f"已复制 AI 文件路径到剪贴板：{path_str}")
+        messagebox.showinfo(
+            APP_TITLE,
+            f"已复制到剪贴板，可直接粘贴给 AI：\n\n{path_str}",
+            parent=self,
+        )
+
+    def open_export_history(self):
+        self._refresh_history_and_combo()
+        if not self._history_records:
+            messagebox.showinfo(
+                APP_TITLE,
+                "当前输出目录下还没有发现任何历史导出记录。\n\n可以先导出一位好友试试。",
+                parent=self,
+            )
+            return
+        dlg = _ExportHistoryDialog(
+            self,
+            self._history_records,
+            on_preview=lambda jp: open_chat_preview(self, jp),
+            on_open_path=self._open_local_path,
+        )
+        self.wait_window(dlg)
+        rec = dlg.selected_for_incremental
+        if rec is not None:
+            cname = rec.get("chat_name") or rec.get("username") or ""
+            self._suppress_name_reset = True
+            try:
+                self.name_var.set(cname)
+            finally:
+                self._suppress_name_reset = False
+            if rec.get("username"):
+                self.selected_contact = {
+                    "name": cname,
+                    "username": rec["username"],
+                    "is_group": bool(rec.get("is_group")),
+                }
+            else:
+                self.selected_contact = None
+            self.scope_panel.mode_var.set("incremental")
+            self.scope_panel._sync_state()
+            self._remember_chat(cname, rec.get("username") or "", bool(rec.get("is_group")))
+            self._refresh_history_and_combo()
+            self.log(f"已从导出记录选中「{cname}」并切换到「仅导出新增」，点击「开始导出」即可只导新增。")
+
     def show_feature_help(self):
         messagebox.showinfo(
             "功能说明",
-            "1. 仅导出新增（增量）：\n"
-            "   只抓取上次之后的新消息及附件，直接追加更新到原来的 chat_full_for_llm.* 文件里，不再新建 delta_* 子文件夹。\n\n"
-            "2. 专有词纠错（仅 Qwen3-ASR 支持）：\n"
+            "1. 好友快速选择 & 导出记录：\n"
+            "   「好友/群聊」下拉箭头里会自动记住你选过/导过的好友；点「导出记录…」可查看每个人已导出的条数、日期并一键续导新增。\n\n"
+            "2. 仅导出新增（增量）：\n"
+            "   只抓取上次之后的新消息及附件，直接追加更新到原来的 chat_full_for_llm.* 文件里，不再新建 delta_* 子文件夹；界面会预估本次日期范围。\n\n"
+            "3. 专有词纠错（仅 Qwen3-ASR 支持）：\n"
             "   填聊天里常出现的行业词/人名/游戏词，用逗号隔开（例如：公会战,合服,开新服），能明显减少语音转文字的同音错别字；不需要可留空。\n\n"
-            "3. 重新识别语音：\n"
+            "4. 重新识别语音：\n"
             "   平时不勾选（会直接复用历史缓存，几秒完成）；只有改了专有词或换了识别模型，想把旧语音重听一遍时才勾选。\n\n"
-            "4. 生成 AI 精简版 TXT：\n"
-            "   额外生成一个更省字数的 *_for_llm_compact.txt，去掉文件路径、把语音文字直接放进发言行、合并连发短消息，直接发给 GPT/Claude/Gemini 效果更好。\n\n"
-            "5. 长记录自动分段：\n"
-            "   聊天记录特别长、AI 一次发不完时，可按每 5万/10万/20万字自动拆成多个 part01、part02… 文件；一般选「不分段」即可。",
+            "5. 生成 AI 精简版 TXT & 长记录自动分段：\n"
+            "   默认已为您开启 AI 最佳实践：输出更省字数的 *_for_llm_compact.txt，并在超出 5 万字时在 ai_parts/ 下按整天日期自动拆分并生成「00_索引_发给AI先看这个.md」。",
             parent=self,
         )
 
@@ -820,6 +1233,7 @@ class App(tk.Tk):
         self.cancel_event = threading.Event()
         self._set_export_buttons("disabled")
         self.pick_chat_btn.configure(state="disabled")
+        self.history_btn.configure(state="disabled")
         self.clear_cache_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.open_btn.configure(state="disabled")
@@ -833,8 +1247,10 @@ class App(tk.Tk):
         self.cancel_event = None
         self._set_export_buttons("normal")
         self.pick_chat_btn.configure(state="normal")
+        self.history_btn.configure(state="normal")
         self.clear_cache_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
+        self._update_current_history_banner()
 
     def start_export(self):
         name = self.name_var.get().strip()
@@ -1087,6 +1503,12 @@ class App(tk.Tk):
                         finally:
                             self._suppress_name_reset = False
                         self.selected_contact = dlg.selected
+                        self._remember_chat(
+                            dlg.selected.get("name") or dlg.selected["username"],
+                            dlg.selected.get("username") or "",
+                            bool(dlg.selected.get("is_group")),
+                        )
+                        self._refresh_history_and_combo()
                         self.log(f"已选择会话：{dlg.selected.get('name')} ({dlg.selected['username']})")
                 elif kind == "chats_error":
                     self.pick_chat_btn.configure(state="normal")
@@ -1105,6 +1527,13 @@ class App(tk.Tk):
                     self.progress_bar.configure(value=100)
                     out_exists = Path(payload["output_dir"]).exists()
                     self.open_btn.configure(state="normal" if out_exists else "disabled")
+                    wm_after = payload.get("watermark_after") or {}
+                    self._remember_chat(
+                        payload.get("chat_name") or "",
+                        (self.selected_contact or {}).get("username") or "",
+                        bool(payload.get("is_group")),
+                    )
+                    self._refresh_history_and_combo()
 
                     cleanup_ok = payload.get("sensitive_cache_cleanup", True)
                     cleanup_error = payload.get("sensitive_cache_cleanup_error")
@@ -1191,6 +1620,7 @@ class App(tk.Tk):
                     self.progress_bar.configure(value=100)
                     self.open_btn.configure(state="normal")
                     self.preview_btn.configure(state="disabled")
+                    self._refresh_history_and_combo()
 
                     cleanup_ok = payload.get("sensitive_cache_cleanup", True)
                     cleanup_error = payload.get("sensitive_cache_cleanup_error")

@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 import app_config
 import asr_engine
+import export_range
 import llm_formatter
 
 
@@ -335,26 +336,107 @@ class LlmFormatterAndConfigTests(unittest.TestCase):
             self.assertEqual(res["message_count"], 3)
             self.assertTrue(Path(res["compact_txt"]).is_file())
             self.assertGreaterEqual(len(res["chunk_files"]), 2)
+            parts_dir = chat_dir / "ai_parts"
+            self.assertTrue((parts_dir / "00_索引_发给AI先看这个.md").is_file())
+            self.assertTrue(any("2026-12-01" in Path(p).name for p in res["chunk_files"]))
+
+            # Also verify calendar-month splitting (-1) across two months.
+            compact_txt = Path(res["compact_txt"])
+            compact_txt.write_text(
+                "Header\n" + "=" * 70 + "\n\n"
+                "========== 2026-10-20 ==========\n\n10:00:00 | 我：十月内容\n\n"
+                "========== 2026-11-05 ==========\n\n10:00:00 | 我：十一月内容\n",
+                encoding="utf-8-sig",
+            )
+            month_parts = llm_formatter.split_text_by_date_chunks(compact_txt, -1)
+            self.assertEqual(len(month_parts), 2)
+            self.assertEqual(month_parts[0].name, "01_2026-10.txt")
+            self.assertEqual(month_parts[1].name, "02_2026-11.txt")
+
             merged_json = json.loads(Path(res["json"]).read_text(encoding="utf-8-sig"))
             self.assertEqual(
                 merged_json["messages"][-1]["media"]["path"],
                 "delta_20261202_100000/media/voices/3.wav",
             )
 
-    def test_app_config_roundtrip_and_corrupt_fallback(self):
+    def test_app_config_roundtrip_and_recent_chats(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
             defaults = app_config.load_settings(cfg_path)
             self.assertEqual(defaults["asr_model"], "")
+            self.assertEqual(defaults["split_chars"], 50000)
+            self.assertEqual(defaults["recent_chats"], [])
             for flag in ("images", "files", "voices", "videos", "transcribe", "llm_compact"):
                 self.assertTrue(defaults[flag], f"{flag} should default to True")
-            app_config.save_settings({"asr_model": "qwen3_asr", "split_chars": 50000, "llm_compact": True}, cfg_path)
+
+            recents = app_config.record_recent_chat([], "张三", "wxid_1", False, limit=3)
+            recents = app_config.record_recent_chat(recents, "项目群", "123@chatroom", True, limit=3)
+            recents = app_config.record_recent_chat(recents, "张三改名", "wxid_1", False, limit=3)
+            self.assertEqual(len(recents), 2)
+            self.assertEqual(recents[0]["name"], "张三改名")
+
+            app_config.save_settings({
+                "asr_model": "qwen3_asr",
+                "split_chars": -1,
+                "llm_compact": True,
+                "recent_chats": recents,
+            }, cfg_path)
             loaded = app_config.load_settings(cfg_path)
             self.assertEqual(loaded["asr_model"], "qwen3_asr")
-            self.assertEqual(loaded["split_chars"], 50000)
-            self.assertTrue(loaded["llm_compact"])
+            self.assertEqual(loaded["split_chars"], -1)
+            self.assertEqual(len(loaded["recent_chats"]), 2)
             cfg_path.write_text("{corrupt json", encoding="utf-8")
-            self.assertEqual(app_config.load_settings(cfg_path)["split_chars"], 0)
+            self.assertEqual(app_config.load_settings(cfg_path)["split_chars"], 50000)
+
+    def test_list_export_history_and_incremental_window_estimate(self):
+        from datetime import date
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            chat_dir = out_root / "布老师"
+            (chat_dir / "ai_parts").mkdir(parents=True)
+            (chat_dir / "chat_full_for_llm.txt").write_text("txt", encoding="utf-8-sig")
+            (chat_dir / "chat_full_for_llm_compact.txt").write_text("compact", encoding="utf-8-sig")
+            (chat_dir / "ai_parts" / "00_索引_发给AI先看这个.md").write_text("idx", encoding="utf-8")
+            (chat_dir / "chat_full_parsed.json").write_text(
+                json.dumps({
+                    "chat_type": "private",
+                    "chat_name": "布老师",
+                    "message_count": 5457,
+                    "messages": [],
+                }, ensure_ascii=False),
+                encoding="utf-8-sig",
+            )
+            (out_root / ".export_state.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "chats": {
+                        "kaixuanduoduo": {
+                            "chat_name": "布老师",
+                            "last_sort_seq": 100,
+                            "last_time_text": "2026-12-02 23:37:46",
+                            "updated_at": "2026-12-03 18:09:52",
+                        }
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            records = export_range.list_export_history(out_root)
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["chat_name"], "布老师")
+            self.assertEqual(rec["message_count"], 5457)
+            self.assertIsNotNone(rec["compact_txt_path"])
+            self.assertIsNotNone(rec["ai_index_path"])
+
+            est = export_range.estimate_incremental_window(rec, today=date(2026, 12, 4))
+            self.assertTrue(est["has_history"])
+            self.assertIn("5,457 条", est["summary_text"])
+            self.assertIn("2026-12-02", est["range_short"])
+            self.assertIn("2026-12-04", est["range_short"])
+
+            empty_est = export_range.estimate_incremental_window(None, today=date(2026, 12, 4))
+            self.assertFalse(empty_est["has_history"])
 
 
 if __name__ == "__main__":
