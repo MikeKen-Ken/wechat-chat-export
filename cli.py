@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import argparse
 
-from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL
+from asr_engine import ASR_MODELS, default_asr_model
 from exporter_core import (
     clear_sensitive_cache,
     export_all_chats,
@@ -37,8 +37,13 @@ if __name__ == "__main__":
     p.add_argument(
         "--asr-model",
         choices=tuple(ASR_MODELS.keys()),
-        default=DEFAULT_ASR_MODEL,
-        help=f"选择本地语音识别模型（默认：{DEFAULT_ASR_MODEL}）",
+        default=None,
+        help="选择本地语音识别模型（默认在已安装 GPU 引擎时自动选用 qwen3_asr_1_7b_gpu，否则选用 qwen3_asr）",
+    )
+    p.add_argument(
+        "--gpu-dir",
+        default=None,
+        help="外接 GPU 语音引擎目录（留空则自动读取配置或默认位置）",
     )
     p.add_argument(
         "--asr-hotwords",
@@ -217,6 +222,7 @@ if __name__ == "__main__":
             llm_compact=a.llm_compact,
             split_chars=a.split_chars,
             overwrite_existing=a.overwrite_existing,
+            gpu_engine_dir=a.gpu_dir,
         )
         print(
             f"可可靠识别会话 {result['discovered_total']}，"
@@ -265,6 +271,7 @@ if __name__ == "__main__":
         llm_compact=a.llm_compact,
         split_chars=a.split_chars,
         overwrite_existing=a.overwrite_existing,
+        gpu_engine_dir=a.gpu_dir,
     )
     if result.get("no_new_messages"):
         print("没有新增消息，跳过本次增量导出。")

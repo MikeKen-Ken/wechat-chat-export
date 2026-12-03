@@ -578,5 +578,149 @@ class OverwriteExportTests(unittest.TestCase):
             self.assertTrue(Path(res1["txt"]).is_file())
 
 
+class ExternalGPUASRTests(unittest.TestCase):
+    def test_gpu_model_cache_key_is_isolated_from_06b_cpu(self):
+        sha = "b" * 64
+        k_gpu = asr_engine.make_asr_cache_key(sha, "qwen3_asr_1_7b_gpu", "公会战")
+        k_cpu = asr_engine.make_asr_cache_key(sha, "qwen3_asr", "公会战")
+        self.assertNotEqual(k_gpu, k_cpu)
+        self.assertTrue(k_gpu.startswith("qwen3_asr_1_7b_gpu:hw="))
+
+    def test_external_gpu_recognizer_ndjson_batch_and_close(self):
+        import io
+        ready_line = json.dumps({
+            "event": "ready",
+            "device": "cuda:0",
+            "gpu_name": "RTX 5060 Ti",
+            "vram_total_mb": 8151,
+            "vram_free_mb": 5800,
+        }) + "\n"
+        resp_line = json.dumps({
+            "id": 1,
+            "results": [
+                {"text": "第一条", "error": None},
+                {"text": "", "error": "empty"},
+            ],
+        }) + "\n"
+
+        written_chunks = []
+        fake_stdin = io.StringIO()
+        orig_write = fake_stdin.write
+        fake_stdin.write = lambda s: (written_chunks.append(s), orig_write(s))[1]
+        fake_stdout = io.StringIO(ready_line + resp_line)
+        fake_proc = Mock()
+        fake_proc.stdin = fake_stdin
+        fake_proc.stdout = fake_stdout
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.poll.return_value = None
+
+        with patch.object(asr_engine.subprocess, "Popen", return_value=fake_proc):
+            rec = asr_engine.ExternalGPUASRRecognizer(
+                "qwen3_asr_1_7b_gpu",
+                Path("gpu_python.exe"),
+                Path("gpu_asr_worker.py"),
+                Path("Qwen3-ASR-1.7B"),
+                hotwords="公会战",
+            )
+            self.assertEqual(rec.gpu_name, "RTX 5060 Ti")
+            out = rec.transcribe_batch([Path("a.wav"), Path("b.wav")])
+            self.assertEqual(out, [("第一条", None), ("", "empty")])
+            rec.close()
+            self.assertIn('"cmd":"quit"', "".join(written_chunks))
+
+    def test_exporter_core_uses_batch_gpu_and_closes_recognizer(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            conn = sqlite3.connect(msg_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_client')")
+            import hashlib
+            md5hex = hashlib.md5(b"wxid_client").hexdigest()
+            conn.execute(
+                f'CREATE TABLE "Msg_{md5hex}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            for i in range(1, 4):
+                conn.execute(
+                    f'INSERT INTO "Msg_{md5hex}" VALUES (?, 34, ?, 2, ?, "", NULL, NULL, NULL, ?)',
+                    (i, 100 + i, 1700000000 + i, i * 10),
+                )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "客户A"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            batch_calls = []
+
+            class FakeGPU:
+                gpu_name = "RTX 5060 Ti"
+                vram_free_mb = 5000
+                closed = False
+
+                def transcribe_batch(self, wavs):
+                    batch_calls.append([w.name for w in wavs])
+                    return [(f"识别-{w.stem}", None) for w in wavs]
+
+                def transcribe_wav(self, wav):
+                    return self.transcribe_batch([wav])[0]
+
+                def close(self):
+                    self.closed = True
+
+            fake_gpu = FakeGPU()
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                # Varying sizes to exercise length sorting
+                wav.write_bytes(b"RIFF" + b"\x00" * (100 * (4 - row["local_id"])))
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": f"gpub_{row['local_id']}",
+                    "previewable": False,
+                }, None, ""
+
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_create_local_asr_recognizer", return_value=fake_gpu),
+                patch.object(core, "_load_asr_cache", return_value=(root / "cache.json", {})),
+            ):
+                res = core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "客户A"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+
+            self.assertEqual(res["media_stats"]["voice_transcripts"], 3)
+            # 3 wavs sorted by size (30_3 shortest, then 20_2, then 10_1) batched in sizes [2, 1]
+            self.assertEqual(batch_calls, [["30_3.wav", "20_2.wav"], ["10_1.wav"]])
+            self.assertTrue(fake_gpu.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

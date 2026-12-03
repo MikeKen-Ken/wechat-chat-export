@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -15,11 +16,29 @@ import time
 import urllib.request
 from pathlib import Path
 
-from app_config import persistent_app_data_dir
+from app_config import load_settings, persistent_app_data_dir
 
 DEFAULT_ASR_MODEL = "qwen3_asr"
+GPU_DIR_ENV = "WECHAT_EXPORT_GPU_DIR"
 
 ASR_MODELS: dict[str, dict] = {
+    "qwen3_asr_1_7b_gpu": {
+        "id": "qwen3_asr_1_7b_gpu",
+        "backend": "gpu_worker",
+        "display_name": "Qwen3-ASR 1.7B GPU（RTX 显卡旗舰 · 最准最快 · 支持专有词）",
+        "short_name": "Qwen3-ASR 1.7B (GPU)",
+        "description": "使用本机独立 PyTorch CUDA 12.8 引擎跑完整 1.7B 大参数模型，准确率与长句完整度最高，支持批量 GPU 加速与专有词纠错。",
+        "dir_name": "Qwen3-ASR-1.7B",
+        "size_hint": "约 4.7 GB + GPU 运行库",
+        "supports_hotwords": True,
+        "required_files": (
+            "config.json",
+            "vocab.json",
+            "merges.txt",
+            "model.safetensors.index.json",
+        ),
+        "sha256_map": {},
+    },
     "qwen3_asr": {
         "id": "qwen3_asr",
         "display_name": "Qwen3-ASR 0.6B INT8（推荐 · 支持热词）",
@@ -100,6 +119,55 @@ def default_asr_threads() -> int:
     return min(8, max(4, cpus // 2))
 
 
+def resolve_gpu_engine_dir(gpu_engine_dir: str | Path | None = None) -> Path:
+    """Resolve external GPU runtime root: explicit > env > settings.json > LOCALAPPDATA."""
+    if gpu_engine_dir is not None and str(gpu_engine_dir).strip():
+        return Path(str(gpu_engine_dir).strip()).expanduser()
+    env_val = (os.environ.get(GPU_DIR_ENV) or "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    try:
+        cfg_val = (load_settings().get("gpu_engine_dir") or "").strip()
+        if cfg_val:
+            return Path(cfg_val).expanduser()
+    except Exception:
+        pass
+    return persistent_app_data_dir() / "gpu-engine"
+
+
+def find_gpu_worker_python(gpu_engine_dir: str | Path | None = None) -> Path | None:
+    root = resolve_gpu_engine_dir(gpu_engine_dir)
+    for cand in (
+        root / ".venv" / "Scripts" / "python.exe",
+        root / "venv" / "Scripts" / "python.exe",
+        root / "python" / "python.exe",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_gpu_worker_script(*, runtime_resource_fn=None) -> Path | None:
+    candidates = []
+    if runtime_resource_fn is not None:
+        candidates.append(runtime_resource_fn("gpu_asr_worker.py"))
+    candidates.append(Path(__file__).resolve().parent / "gpu_asr_worker.py")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def default_asr_model(gpu_engine_dir: str | Path | None = None, *, runtime_resource_fn=None) -> str:
+    """Prefer 1.7B GPU model automatically when the external GPU engine is installed."""
+    ok, _ = local_asr_status(
+        "qwen3_asr_1_7b_gpu",
+        runtime_resource_fn=runtime_resource_fn,
+        gpu_engine_dir=gpu_engine_dir,
+    )
+    return "qwen3_asr_1_7b_gpu" if ok else DEFAULT_ASR_MODEL
+
+
 def normalize_model_id(model_id: str | None) -> str:
     key = (model_id or "").strip().lower()
     if key in ASR_MODELS:
@@ -138,11 +206,22 @@ def _model_dir_has_all_files(base_dir: Path, required_files: tuple[str, ...]) ->
     return all((base_dir / rel).is_file() for rel in required_files)
 
 
-def find_asr_model(model_id: str | None = None, *, runtime_resource_fn=None) -> Path | None:
+def find_asr_model(
+    model_id: str | None = None,
+    *,
+    runtime_resource_fn=None,
+    gpu_engine_dir: str | Path | None = None,
+) -> Path | None:
     """Locate extracted model directory if all required files exist."""
     mid = normalize_model_id(model_id)
     spec = ASR_MODELS[mid]
     required = spec["required_files"]
+    if spec.get("backend") == "gpu_worker":
+        gpu_root = resolve_gpu_engine_dir(gpu_engine_dir)
+        cand = gpu_root / "models" / spec["dir_name"]
+        if _model_dir_has_all_files(cand, required):
+            return cand
+        return None
     candidates = [persistent_asr_model_dir(mid)]
     if runtime_resource_fn is not None:
         candidates.append(runtime_resource_fn("tools", "asr", spec["dir_name"]))
@@ -164,14 +243,37 @@ def local_asr_runtime_status() -> tuple[bool, str]:
     return True, ""
 
 
-def local_asr_status(model_id: str | None = None, *, runtime_resource_fn=None) -> tuple[bool, str]:
+def local_asr_status(
+    model_id: str | None = None,
+    *,
+    runtime_resource_fn=None,
+    gpu_engine_dir: str | Path | None = None,
+) -> tuple[bool, str]:
+    mid = normalize_model_id(model_id)
+    spec = ASR_MODELS[mid]
+    if spec.get("backend") == "gpu_worker":
+        py = find_gpu_worker_python(gpu_engine_dir)
+        if py is None:
+            gpu_root = resolve_gpu_engine_dir(gpu_engine_dir)
+            return False, f"未检测到外接 GPU 引擎环境（期望位于 {gpu_root}）"
+        script = find_gpu_worker_script(runtime_resource_fn=runtime_resource_fn)
+        if script is None:
+            return False, "缺少 gpu_asr_worker.py 启动脚本"
+        model_dir = find_asr_model(
+            mid,
+            runtime_resource_fn=runtime_resource_fn,
+            gpu_engine_dir=gpu_engine_dir,
+        )
+        if model_dir is None:
+            return False, f"未找到 {spec['short_name']} 模型权重目录"
+        return True, ""
+
     ok, reason = local_asr_runtime_status()
     if not ok:
         return False, reason
-    mid = normalize_model_id(model_id)
     model_dir = find_asr_model(mid, runtime_resource_fn=runtime_resource_fn)
     if model_dir is None:
-        return False, f"未安装 {ASR_MODELS[mid]['short_name']} 本地语音识别模型"
+        return False, f"未安装 {spec['short_name']} 本地语音识别模型"
     return True, ""
 
 
@@ -286,12 +388,24 @@ def install_local_asr_model(
         if progress:
             progress(msg)
 
+    mid = normalize_model_id(model_id)
+    spec = ASR_MODELS[mid]
+    if spec.get("backend") == "gpu_worker":
+        ok_gpu, reason_gpu = local_asr_status(
+            mid,
+            runtime_resource_fn=runtime_resource_fn,
+        )
+        if ok_gpu:
+            log(f"{spec['short_name']} 已就绪。")
+            return str(find_asr_model(mid, runtime_resource_fn=runtime_resource_fn))
+        raise RuntimeError(
+            f"{reason_gpu}。请先配置或安装外接 GPU 引擎后再使用，或改选内置 CPU 模型（如 Qwen3-ASR 0.6B）。"
+        )
+
     ok, reason = local_asr_runtime_status()
     if not ok:
         raise RuntimeError(reason)
 
-    mid = normalize_model_id(model_id)
-    spec = ASR_MODELS[mid]
     existing = find_asr_model(mid, runtime_resource_fn=runtime_resource_fn)
     if existing is not None and _verify_model_hashes(existing, spec.get("sha256_map", {})):
         log(f"{spec['short_name']} 模型已经安装，无需重复下载。")
@@ -469,6 +583,147 @@ class LocalASRRecognizer:
             return "", f"本地语音识别失败：{type(exc).__name__}: {exc}"
 
 
+def _subprocess_no_window_kwargs() -> dict:
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    si.wShowWindow = 0
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "startupinfo": si,
+    }
+
+
+class ExternalGPUASRRecognizer:
+    """Manage a persistent external GPU worker subprocess via NDJSON stdin/stdout."""
+
+    def __init__(
+        self,
+        model_id: str,
+        python_exe: Path,
+        worker_script: Path,
+        model_dir: Path,
+        *,
+        hotwords: str = "",
+        device: str = "cuda:0",
+    ):
+        self.model_id = model_id
+        self.hotwords = hotwords
+        self._req_id = 0
+        self._lock = threading.Lock()
+        self.device = device
+        self.gpu_name = ""
+        self.vram_total_mb = 0
+        self.vram_free_mb = 0
+
+        cmd = [
+            str(python_exe),
+            "-u",
+            str(worker_script),
+            "--model-dir",
+            str(model_dir),
+            "--device",
+            device,
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **_subprocess_no_window_kwargs(),
+        )
+        try:
+            ready_line = self._proc.stdout.readline() if self._proc.stdout else ""
+            if not ready_line:
+                err_tail = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(f"GPU 引擎启动失败：{err_tail.strip()[-400:] or '无输出'}")
+            info = json.loads(ready_line)
+            if info.get("event") != "ready":
+                raise RuntimeError(info.get("error") or f"GPU 引擎返回异常：{info}")
+            self.device = str(info.get("device") or device)
+            self.gpu_name = str(info.get("gpu_name") or "")
+            self.vram_total_mb = int(info.get("vram_total_mb") or 0)
+            self.vram_free_mb = int(info.get("vram_free_mb") or 0)
+        except Exception:
+            self.close()
+            raise
+
+    def transcribe_batch(self, wav_paths: list[Path]) -> list[tuple[str, str | None]]:
+        if not wav_paths:
+            return []
+        with self._lock:
+            if self._proc.poll() is not None or not self._proc.stdin or not self._proc.stdout:
+                return [("", "GPU 推理进程已意外退出")] * len(wav_paths)
+            self._req_id += 1
+            payload = {
+                "id": self._req_id,
+                "wavs": [str(p) for p in wav_paths],
+                "context": self.hotwords,
+            }
+            try:
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+                if not line:
+                    return [("", "GPU 推理进程未返回结果")] * len(wav_paths)
+                resp = json.loads(line)
+                items = resp.get("results") or []
+                out: list[tuple[str, str | None]] = []
+                for idx in range(len(wav_paths)):
+                    if idx < len(items) and isinstance(items[idx], dict):
+                        txt = _clean_asr_text(items[idx].get("text") or "")
+                        err = items[idx].get("error")
+                        out.append((txt, err if not txt else None))
+                    else:
+                        out.append(("", "GPU 返回条数不匹配"))
+                return out
+            except Exception as exc:
+                return [("", f"GPU 推理通信异常：{type(exc).__name__}: {exc}")] * len(wav_paths)
+
+    def transcribe_wav(self, wav_path: Path) -> tuple[str, str | None]:
+        return self.transcribe_batch([wav_path])[0]
+
+    def close(self):
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin:
+                proc.stdin.write('{"cmd":"quit"}\n')
+                proc.stdin.flush()
+                proc.wait(timeout=4)
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+        except Exception:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if pipe:
+                    pipe.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
 def create_local_asr_recognizer(
     model_id: str | None = None,
     *,
@@ -476,17 +731,38 @@ def create_local_asr_recognizer(
     num_threads: int | None = None,
     provider: str = "cpu",
     runtime_resource_fn=None,
-) -> LocalASRRecognizer:
+    gpu_engine_dir: str | Path | None = None,
+):
     mid = normalize_model_id(model_id)
-    ok, reason = local_asr_status(mid, runtime_resource_fn=runtime_resource_fn)
+    ok, reason = local_asr_status(
+        mid,
+        runtime_resource_fn=runtime_resource_fn,
+        gpu_engine_dir=gpu_engine_dir,
+    )
     if not ok:
         raise RuntimeError(reason)
 
+    norm_hotwords = normalize_hotwords(hotwords)
+    spec = ASR_MODELS[mid]
+    model_dir = find_asr_model(
+        mid,
+        runtime_resource_fn=runtime_resource_fn,
+        gpu_engine_dir=gpu_engine_dir,
+    )
+    if spec.get("backend") == "gpu_worker":
+        py_exe = find_gpu_worker_python(gpu_engine_dir)
+        worker_script = find_gpu_worker_script(runtime_resource_fn=runtime_resource_fn)
+        return ExternalGPUASRRecognizer(
+            mid,
+            py_exe,
+            worker_script,
+            model_dir,
+            hotwords=norm_hotwords,
+        )
+
     import sherpa_onnx
 
-    model_dir = find_asr_model(mid, runtime_resource_fn=runtime_resource_fn)
     threads = int(num_threads) if num_threads and num_threads > 0 else default_asr_threads()
-    norm_hotwords = normalize_hotwords(hotwords)
 
     if mid == "qwen3_asr":
         kwargs = {

@@ -21,6 +21,7 @@ DEFAULT_SETTINGS = {
     "transcribe": True,
     "asr_model": "",
     "asr_hotwords": "",
+    "gpu_engine_dir": "",
     "retranscribe": False,
     "llm_compact": True,
     "split_chars": 50000,

@@ -15,6 +15,7 @@ on:
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
+      - "gpu_asr_worker.py"
       - "llm_formatter.py"
       - "preview.py"
       - "wechat_data_dirs.py"
@@ -36,6 +37,7 @@ on:
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
+      - "gpu_asr_worker.py"
       - "llm_formatter.py"
       - "preview.py"
       - "wechat_data_dirs.py"
@@ -152,7 +154,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile app.py app_config.py app_range_ui.py asr_engine.py cli.py export_range.py exporter_core.py llm_formatter.py preview.py wechat_data_dirs.py
+          python -m py_compile app.py app_config.py app_range_ui.py asr_engine.py cli.py export_range.py exporter_core.py gpu_asr_worker.py llm_formatter.py preview.py wechat_data_dirs.py
 
       - name: Unit tests
         shell: pwsh
@@ -177,6 +179,7 @@ jobs:
             --collect-all sherpa_onnx `
             --collect-all soundfile `
             --hidden-import win32timezone `
+            --add-data "gpu_asr_worker.py;." `
             --add-binary "tools/rust-silk.exe;tools" `
             app.py
 

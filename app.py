@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 import psutil
 
 from app_config import load_settings, record_recent_chat, save_settings
-from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL, normalize_model_id
+from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL, default_asr_model, normalize_model_id
 from export_range import estimate_incremental_window, list_export_history
 from exporter_core import (
     ExportCancelledError,
@@ -557,20 +557,26 @@ class App(tk.Tk):
         self._asr_id_by_label = {
             spec["display_name"]: mid for mid, spec in ASR_MODELS.items()
         }
-        saved_mid = normalize_model_id(self._settings.get("asr_model") or DEFAULT_ASR_MODEL)
+        raw_saved_mid = (self._settings.get("asr_model") or "").strip().lower()
+        saved_mid = (
+            raw_saved_mid
+            if raw_saved_mid in ASR_MODELS
+            else default_asr_model(self._settings.get("gpu_engine_dir") or None)
+        )
         self.asr_model_label_var = tk.StringVar(value=ASR_MODELS[saved_mid]["display_name"])
         self.asr_combo = ttk.Combobox(
             asr_row,
             textvariable=self.asr_model_label_var,
             values=[spec["display_name"] for spec in ASR_MODELS.values()],
             state="readonly",
-            width=30,
+            width=42,
         )
         self.asr_combo.grid(row=0, column=1, padx=(6, 10), sticky="w")
         self.asr_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_asr_controls())
         _ToolTip(
             self.asr_combo,
-            "推荐使用默认的 Qwen3-ASR 0.6B：带标点、最准、还支持填写专有词纠错。",
+            "已检测到显卡引擎时默认选中 Qwen3-ASR 1.7B GPU（最准最快、支持专有词纠错）；\n"
+            "未装显卡引擎的电脑自动使用 Qwen3-ASR 0.6B CPU 版。",
         )
 
         hotwords_lbl = ttk.Label(asr_row, text="专有词纠错：")
@@ -944,6 +950,7 @@ class App(tk.Tk):
                 "transcribe": self.transcribe_var.get(),
                 "asr_model": self._selected_asr_model_id(),
                 "asr_hotwords": self.hotwords_var.get().strip(),
+                "gpu_engine_dir": self._settings.get("gpu_engine_dir") or "",
                 "retranscribe": self.retranscribe_var.get(),
                 "llm_compact": self.llm_compact_var.get(),
                 "split_chars": self._selected_split_chars(),
@@ -1224,6 +1231,22 @@ class App(tk.Tk):
             spec = ASR_MODELS[asr_model]
             ok, reason = local_asr_status(asr_model)
             if not ok:
+                if spec.get("backend") == "gpu_worker":
+                    fallback = messagebox.askyesno(
+                        APP_TITLE,
+                        f"外接 GPU 引擎暂未就绪：\n{reason}\n\n"
+                        "是否改用内置 CPU 版「Qwen3-ASR 0.6B」继续本次导出？",
+                    )
+                    if fallback:
+                        self.asr_model_label_var.set(ASR_MODELS["qwen3_asr"]["display_name"])
+                        self._sync_asr_controls()
+                        asr_model = "qwen3_asr"
+                        spec = ASR_MODELS[asr_model]
+                        ok, reason = local_asr_status(asr_model)
+                        if ok:
+                            return True
+                    else:
+                        return False
                 if reason.startswith("本地语音识别运行库不可用"):
                     messagebox.showerror(
                         APP_TITLE,
