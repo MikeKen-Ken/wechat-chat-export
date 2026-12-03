@@ -63,7 +63,7 @@ exports/
 在导出界面和命令行中新增两种范围控制，筛选会在图片解密、语音解码和本地语音转文字之前执行，只处理命中消息的附件：
 
 1. **按日期范围导出**：填写开始/结束日期（`YYYY-MM-DD`，或直接点击“今天 / 近7天 / 近30天 / 本月”），输出到 `exports/<会话>/range_YYYY-MM-DD_to_YYYY-MM-DD/` 下的 `chat_range_for_llm.*`，不会覆盖全量结果，也不会改动增量断点。
-2. **仅导出新增（增量导出）**：自动读取 `exports/.export_state.json` 中记录的断点（若此前做过全量导出，会自动识别已有 `chat_full_parsed.json` 作为首次断点基线），仅导出断点之后的新增消息及附件到独立 `exports/<会话>/delta_YYYYMMDD_HHMMSS/` 下的 `chat_delta_for_llm.*`；没有新消息时会提示跳过。
+2. **仅导出新增（增量导出）**：自动读取 `exports/.export_state.json` 中记录的断点（若此前做过全量导出，会自动识别已有 `chat_full_parsed.json` 作为首次断点基线），仅解析断点之后的新增消息与附件，并直接原地原子追加更新到 `exports/<会话>/chat_full_for_llm.*`（附件同步写入 `exports/<会话>/media/`），不再新建 `delta_*` 子文件夹；没有新消息时会提示跳过。
 
 命令行用法：
 

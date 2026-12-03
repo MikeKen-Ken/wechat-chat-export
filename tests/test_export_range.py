@@ -230,18 +230,22 @@ class ExportRangeIntegrationTests(unittest.TestCase):
         wm_mid = export_range.load_watermark(self.out, "wxid_client")
         self.assertEqual(wm_mid["last_sort_seq"], 200)
 
-        # 4. Add a new message and run incremental twice (2nd should be empty, 1st creates delta_*).
+        # 4. Add a new message and run incremental twice (2nd should be empty, 1st appends in-place to chat_full_*).
         msgs.append({"local_id": 3, "sort_seq": 300, "create_time": self._ts(2026, 11, 29), "message_content": "day3-new"})
         create_message_db(self.msg_db, "wxid_client", msgs)
         res_delta = core._export_chat_impl(out_root=self.out, db=db, contact=self.contact, incremental=True)
         self.assertFalse(res_delta["no_new_messages"])
-        self.assertEqual(res_delta["message_count"], 1)
-        self.assertTrue(Path(res_delta["output_dir"]).name.startswith("delta_"))
-        delta_txt = Path(res_delta["txt"]).read_text(encoding="utf-8-sig")
-        self.assertIn("day3-new", delta_txt)
-        self.assertNotIn("day1", delta_txt)
-        # Original full export remains untouched.
-        self.assertIn("day1", Path(res_full["txt"]).read_text(encoding="utf-8-sig"))
+        self.assertEqual(res_delta["added_message_count"], 1)
+        self.assertEqual(res_delta["message_count"], 3)
+        self.assertEqual(res_delta["output_dir"], res_full["output_dir"])
+        self.assertEqual(list((self.out / "客户A").glob("delta_*")), [])
+        full_txt_after = Path(res_full["txt"]).read_text(encoding="utf-8-sig")
+        self.assertIn("day1", full_txt_after)
+        self.assertIn("day2", full_txt_after)
+        self.assertIn("day3-new", full_txt_after)
+        merged_json = json.loads(Path(res_full["json"]).read_text(encoding="utf-8-sig"))
+        self.assertEqual(merged_json["message_count"], 3)
+        self.assertEqual(merged_json["added_message_count"], 1)
 
         res_empty2 = core._export_chat_impl(out_root=self.out, db=db, contact=self.contact, incremental=True)
         self.assertTrue(res_empty2["no_new_messages"])

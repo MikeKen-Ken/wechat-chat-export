@@ -344,7 +344,10 @@ class LlmFormatterAndConfigTests(unittest.TestCase):
     def test_app_config_roundtrip_and_corrupt_fallback(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
-            self.assertEqual(app_config.load_settings(cfg_path)["asr_model"], "")
+            defaults = app_config.load_settings(cfg_path)
+            self.assertEqual(defaults["asr_model"], "")
+            for flag in ("images", "files", "voices", "videos", "transcribe"):
+                self.assertTrue(defaults[flag], f"{flag} should default to True")
             app_config.save_settings({"asr_model": "qwen3_asr", "split_chars": 50000, "llm_compact": True}, cfg_path)
             loaded = app_config.load_settings(cfg_path)
             self.assertEqual(loaded["asr_model"], "qwen3_asr")

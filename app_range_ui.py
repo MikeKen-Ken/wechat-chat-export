@@ -10,7 +10,7 @@ from export_range import compute_preset_dates, parse_date_range
 _MODE_HINTS = {
     "full": "全部记录：导出该会话全部消息（同时刷新增量断点基线）。",
     "range": "按日期范围：只导出指定起止日期（含）内的消息及附件，输出到独立 range_* 文件夹。",
-    "incremental": "仅导出新增：自动从上次导出断点之后提取新消息，输出到独立 delta_时间/ 文件夹，不覆盖历史。",
+    "incremental": "仅导出新增：只提取上次断点之后的新消息及附件，直接追加更新到原聊天文件，不新建子文件夹。",
 }
 
 

@@ -130,7 +130,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--incremental",
         action="store_true",
-        help="仅导出上次断点之后的新增消息，输出到独立 delta_* 文件夹",
+        help="仅导出上次断点之后的新增消息，直接追加更新到原 chat_full_* 文件",
     )
     a = p.parse_args()
 
