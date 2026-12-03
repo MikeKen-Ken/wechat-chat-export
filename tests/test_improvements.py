@@ -717,9 +717,126 @@ class ExternalGPUASRTests(unittest.TestCase):
                 )
 
             self.assertEqual(res["media_stats"]["voice_transcripts"], 3)
-            # 3 wavs sorted by size (30_3 shortest, then 20_2, then 10_1) batched in sizes [2, 1]
-            self.assertEqual(batch_calls, [["30_3.wav", "20_2.wav"], ["10_1.wav"]])
+            # 3 short wavs sorted by duration/size pack into one dynamic batch (cap=8).
+            self.assertEqual(batch_calls, [["30_3.wav", "20_2.wav", "10_1.wav"]])
             self.assertTrue(fake_gpu.closed)
+
+    def test_external_gpu_asr_drains_large_stderr_without_deadlock(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker_py = root / "noisy_worker.py"
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            worker_py.write_text(
+                "import json, sys\n"
+                "sys.stderr.write('BOOT_' + 'A' * 70000 + '\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.write(json.dumps({'event': 'ready', 'device': 'cuda:0', 'gpu_name': 'FakeGPU', 'vram_total_mb': 8192, 'vram_free_mb': 6000}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    if req.get('cmd') == 'quit':\n"
+                "        break\n"
+                "    sys.stderr.write('BATCH_' + 'B' * 70000 + '\\nEND_TAIL_MARKER\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    res = [{'text': f'ok:{i}', 'error': None} for i, _ in enumerate(req.get('wavs', []))]\n"
+                "    sys.stdout.write(json.dumps({'id': req.get('id'), 'results': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+
+            rec_holder = []
+            err_holder = []
+
+            def _run():
+                try:
+                    rec = asr_engine.ExternalGPUASRRecognizer(
+                        "qwen3_asr_1_7b_gpu",
+                        Path(sys.executable),
+                        worker_py,
+                        model_dir,
+                    )
+                    rec_holder.append(rec)
+                    res = rec.transcribe_batch([root / "a.wav", root / "b.wav"])
+                    rec_holder.append(res)
+                    rec.close()
+                except Exception as exc:
+                    err_holder.append(exc)
+
+            t = threading.Thread(target=_run, daemon=True)
+            t.start()
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive(), "ExternalGPUASRRecognizer deadlocked on >64KB stderr")
+            self.assertEqual(err_holder, [])
+            self.assertEqual(rec_holder[1], [("ok:0", None), ("ok:1", None)])
+            self.assertIn("END_TAIL_MARKER", rec_holder[0].stderr_tail(400))
+
+    def test_build_gpu_asr_batches_duration_caps_and_padding_splits(self):
+        core = load_core()
+
+        def _fake_items(durations):
+            items = []
+            for idx, d in enumerate(durations):
+                items.append((idx + 1, {}, {"path": f"v_{idx}_{d:.1f}.wav", "_dur": d}, f"sha_{idx}"))
+            return items
+
+        dur_map = {}
+
+        def _fake_dur(p: Path) -> float:
+            return dur_map[p.name]
+
+        with patch.object(core, "_estimate_wav_duration_sec", side_effect=_fake_dur):
+            # 10 short clips (3.0s each) -> [8, 2]
+            short_items = _fake_items([3.0] * 10)
+            dur_map = {Path(it[2]["path"]).name: it[2]["_dur"] for it in short_items}
+            self.assertEqual([len(b) for b in core._build_gpu_asr_batches(short_items)], [8, 2])
+
+            # 6 medium clips (15.0s each) -> [4, 2]
+            med_items = _fake_items([15.0] * 6)
+            dur_map = {Path(it[2]["path"]).name: it[2]["_dur"] for it in med_items}
+            self.assertEqual([len(b) for b in core._build_gpu_asr_batches(med_items)], [4, 2])
+
+            # 3 long clips (35.0s each) -> [2, 1]
+            long_items = _fake_items([35.0] * 3)
+            dur_map = {Path(it[2]["path"]).name: it[2]["_dur"] for it in long_items}
+            self.assertEqual([len(b) for b in core._build_gpu_asr_batches(long_items)], [2, 1])
+
+            # Padding waste split: 2.0s, 2.5s pack together, then 8.0s > max(3.6, 6.0) starts new batch
+            jump_items = _fake_items([8.0, 2.5, 2.0])
+            dur_map = {Path(it[2]["path"]).name: it[2]["_dur"] for it in jump_items}
+            batches = core._build_gpu_asr_batches(jump_items)
+            self.assertEqual([len(b) for b in batches], [2, 1])
+            self.assertEqual([Path(it[2]["path"]).name for it in batches[1]], ["v_0_8.0.wav"])
+
+    def test_gpu_worker_recursive_oom_halving(self):
+        orig_stdout = sys.stdout
+        try:
+            spec = importlib.util.spec_from_file_location("_test_gpu_worker", ROOT / "gpu_asr_worker.py")
+            worker = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(worker)
+        finally:
+            sys.stdout = orig_stdout
+
+        call_sizes = []
+
+        class FakeModel:
+            def transcribe(self, audio, language=None, context=""):
+                n = len(audio)
+                call_sizes.append(n)
+                if n > 2:
+                    raise RuntimeError("CUDA out of memory")
+                return [SimpleNamespace(text=f"txt:{w}") for w in audio]
+
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None),
+        )
+        wavs = [f"clip_{i}.wav" for i in range(8)]
+        with patch.object(worker, "_load_wav_16k", side_effect=lambda w: w):
+            results = worker._transcribe_batch(FakeModel(), fake_torch, wavs, "")
+
+        # 8 fails -> splits 4 + 4; each 4 fails -> splits 2 + 2; so sizes [8, 4, 2, 2, 4, 2, 2]
+        self.assertEqual(call_sizes, [8, 4, 2, 2, 4, 2, 2])
+        self.assertEqual(results, [{"text": f"txt:clip_{i}.wav", "error": None} for i in range(8)])
 
 
 if __name__ == "__main__":

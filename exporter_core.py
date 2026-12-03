@@ -14,8 +14,10 @@ import tempfile
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 import urllib.request
+import wave
 import zipfile
 from collections import Counter
 from contextlib import contextmanager
@@ -2172,6 +2174,58 @@ def _transcribe_wav_local(recognizer, wav_path: Path):
     return asr_engine.LocalASRRecognizer("custom", recognizer).transcribe_wav(wav_path)
 
 
+def _estimate_wav_duration_sec(wav_path: Path) -> float:
+    try:
+        with wave.open(str(wav_path), "rb") as w:
+            sr = w.getframerate()
+            frames = w.getnframes()
+            if sr > 0 and frames >= 0:
+                return frames / float(sr)
+    except Exception:
+        pass
+    try:
+        return wav_path.stat().st_size / 48000.0
+    except OSError:
+        return 0.0
+
+
+def _build_gpu_asr_batches(uncached_items: list) -> list[list]:
+    """Sort uncached voice items by duration and pack dynamic GPU batches."""
+    if not uncached_items:
+        return []
+
+    def _cap_for_dur(dur: float) -> int:
+        if dur <= 12.0:
+            return 8
+        if dur <= 28.0:
+            return 4
+        return 2
+
+    scored = sorted(
+        ((_estimate_wav_duration_sec(Path(item[2]["path"])), idx, item) for idx, item in enumerate(uncached_items)),
+        key=lambda x: (x[0], x[1]),
+    )
+
+    batches: list[list] = []
+    cur_batch: list = []
+    batch_min_dur = 0.0
+    for dur, _idx, item in scored:
+        cap = _cap_for_dur(dur)
+        if not cur_batch:
+            cur_batch = [item]
+            batch_min_dur = dur
+            continue
+        if len(cur_batch) >= cap or dur > max(batch_min_dur * 1.8, batch_min_dur + 4.0):
+            batches.append(cur_batch)
+            cur_batch = [item]
+            batch_min_dur = dur
+        else:
+            cur_batch.append(item)
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
+
+
 def _read_asr_cache_file(path: Path) -> dict:
     return asr_engine.read_asr_cache_file(path)
 
@@ -3275,7 +3329,7 @@ def _export_chat_impl(
                         asr_cache[cache_key] = asr_text
                         asr_cache_dirty = True
                         asr_unsaved_count += 1
-                        if asr_unsaved_count >= 25 and asr_cache_path:
+                        if asr_unsaved_count >= 24 and asr_cache_path:
                             _save_asr_cache(asr_cache_path, asr_cache)
                             asr_unsaved_count = 0
                             asr_cache_dirty = False
@@ -3285,19 +3339,12 @@ def _export_chat_impl(
 
             use_batch_gpu = hasattr(asr_recognizer, "transcribe_batch") and uncached_items
             if use_batch_gpu:
-                # Sort by WAV file size so clips of similar length batch together without padding waste.
-                def _wav_size(item):
-                    try:
-                        return Path(item[2]["path"]).stat().st_size
-                    except OSError:
-                        return 0
-
-                sorted_uncached = sorted(uncached_items, key=_wav_size)
-                batch_size = 2
+                batches = _build_gpu_asr_batches(uncached_items)
                 processed_uncached = 0
-                for start_i in range(0, len(sorted_uncached), batch_size):
+                last_logged_uncached = 0
+                t_asr_start = time.monotonic()
+                for batch in batches:
                     _check_cancelled(cancel_event)
-                    batch = sorted_uncached[start_i:start_i + batch_size]
                     wav_paths = [Path(item[2]["path"]) for item in batch]
                     batch_res = asr_recognizer.transcribe_batch(wav_paths)
                     for (_idx, msg, media, voice_sha), (asr_text, asr_reason) in zip(batch, batch_res):
@@ -3305,11 +3352,24 @@ def _export_chat_impl(
                         processed_uncached += 1
                         done_total = media_stats["voice_transcripts_cached"] + processed_uncached
                         _emit_pct(progress_pct, total_rows_n + done_total, total_rows_n + len(asr_targets))
-                        if progress and done_total % 20 == 0:
-                            log(
-                                f"语音转文字进度：{done_total}/{len(asr_targets)}"
-                                f"（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}）"
-                            )
+                    if progress and (
+                        processed_uncached == len(batch)
+                        or processed_uncached - last_logged_uncached >= 16
+                        or processed_uncached == len(uncached_items)
+                    ):
+                        last_logged_uncached = processed_uncached
+                        done_total = media_stats["voice_transcripts_cached"] + processed_uncached
+                        elapsed = time.monotonic() - t_asr_start
+                        speed_hint = ""
+                        if elapsed >= 0.5 and processed_uncached > 0:
+                            rate = processed_uncached / elapsed
+                            remain = len(uncached_items) - processed_uncached
+                            eta_sec = int(round(remain / rate)) if rate > 0 else 0
+                            speed_hint = f"，约 {rate:.1f} 条/秒" + (f"，预计剩余 {eta_sec} 秒" if remain > 0 else "")
+                        log(
+                            f"语音转文字进度：{done_total}/{len(asr_targets)}"
+                            f"（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}{speed_hint}）"
+                        )
             else:
                 for step_i, (_idx, msg, media, voice_sha) in enumerate(uncached_items, 1):
                     _check_cancelled(cancel_event)
