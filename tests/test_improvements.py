@@ -366,7 +366,7 @@ class LlmFormatterAndConfigTests(unittest.TestCase):
             self.assertEqual(defaults["asr_model"], "")
             self.assertEqual(defaults["split_chars"], 50000)
             self.assertEqual(defaults["recent_chats"], [])
-            for flag in ("images", "files", "voices", "videos", "transcribe", "llm_compact"):
+            for flag in ("images", "files", "voices", "videos", "transcribe", "llm_compact", "overwrite_existing"):
                 self.assertTrue(defaults[flag], f"{flag} should default to True")
 
             recents = app_config.record_recent_chat([], "张三", "wxid_1", False, limit=3)
@@ -437,6 +437,145 @@ class LlmFormatterAndConfigTests(unittest.TestCase):
 
             empty_est = export_range.estimate_incremental_window(None, today=date(2026, 12, 4))
             self.assertFalse(empty_est["has_history"])
+
+
+class OverwriteExportTests(unittest.TestCase):
+    def _create_msg_db(self, db_path: Path, messages: list[dict]):
+        import hashlib
+        if db_path.exists():
+            db_path.unlink()
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+        conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+        conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_client')")
+        md5hex = hashlib.md5(b"wxid_client").hexdigest()
+        conn.execute(
+            f'CREATE TABLE "Msg_{md5hex}" ('
+            "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+            "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+            "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+        )
+        for m in messages:
+            conn.execute(
+                f'INSERT INTO "Msg_{md5hex}" VALUES (?, ?, ?, 2, ?, ?, NULL, NULL, NULL, ?)',
+                (m["local_id"], m.get("local_type", 1), 1000 + m["local_id"], m["create_time"], m["content"], m["sort_seq"]),
+            )
+        conn.commit()
+        conn.close()
+
+    def _fake_db(self, db_path: Path):
+        class FakeDB:
+            _db_files = []
+            def _message_dbs(self):
+                return ["message/message_0.db"]
+            def _open(self, rel):
+                return sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+            def _nickname_index(self):
+                return {"wxid_self": "我", "wxid_client": "客户A"}
+            def get_self_info(self):
+                return {"username": "wxid_self"}
+        return FakeDB()
+
+    def test_full_export_overwrite_cleans_stale_artifacts_after_success(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_root = root / "exports"
+            chat_dir = out_root / "客户A"
+            (chat_dir / "delta_20261201_120000").mkdir(parents=True)
+            stale_ro = chat_dir / "delta_20261201_120000" / "chat_delta_for_llm.txt"
+            stale_ro.write_text("old delta", encoding="utf-8")
+            os.chmod(stale_ro, stat.S_IREAD)
+            (chat_dir / "range_2026-11-01_to_2026-11-02").mkdir(parents=True)
+            (chat_dir / "ai_parts").mkdir(parents=True)
+            (chat_dir / "ai_parts" / "01_old.txt").write_text("stale part", encoding="utf-8")
+            (chat_dir / "chat_merged_for_llm.txt").write_text("stale merged", encoding="utf-8")
+            (chat_dir / "chat_full_for_llm_compact.txt").write_text("stale compact", encoding="utf-8")
+            (chat_dir / "media" / "videos").mkdir(parents=True)
+            orphan_vid = chat_dir / "media" / "videos" / "999_999.mp4"
+            orphan_vid.write_bytes(b"orphan")
+            os.chmod(orphan_vid, stat.S_IREAD)
+
+            msg_db = root / "message_0.db"
+            self._create_msg_db(msg_db, [{"local_id": 1, "sort_seq": 100, "create_time": 1700000000, "content": "fresh"}])
+            db = self._fake_db(msg_db)
+
+            # 1) If export fails midway, stale files must remain intact.
+            with patch.object(core, "_write_txt", side_effect=RuntimeError("disk full")):
+                with self.assertRaises(RuntimeError):
+                    core._export_chat_impl(
+                        out_root=out_root,
+                        db=db,
+                        contact={"username": "wxid_client", "name": "客户A"},
+                        overwrite_existing=True,
+                    )
+            self.assertTrue(stale_ro.exists())
+            self.assertTrue(orphan_vid.exists())
+
+            # 2) Successful full export with overwrite_existing=True cleans stale artifacts.
+            with patch.object(core, "MediaDownloader", return_value=Mock()):
+                res = core._export_chat_impl(
+                    out_root=out_root,
+                    db=db,
+                    contact={"username": "wxid_client", "name": "客户A"},
+                    export_videos=True,
+                    llm_compact=False,
+                    split_chars=0,
+                    overwrite_existing=True,
+                )
+            self.assertEqual(res["message_count"], 1)
+            self.assertFalse((chat_dir / "delta_20261201_120000").exists())
+            self.assertFalse((chat_dir / "range_2026-11-01_to_2026-11-02").exists())
+            self.assertFalse((chat_dir / "ai_parts").exists())
+            self.assertFalse((chat_dir / "chat_merged_for_llm.txt").exists())
+            self.assertFalse((chat_dir / "chat_full_for_llm_compact.txt").exists())
+            self.assertFalse(orphan_vid.exists())
+            self.assertIn("fresh", Path(res["txt"]).read_text(encoding="utf-8-sig"))
+
+    def test_no_overwrite_preserves_previous_full_and_creates_separate_delta(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_root = root / "exports"
+            msg_db = root / "message_0.db"
+            self._create_msg_db(msg_db, [{"local_id": 1, "sort_seq": 100, "create_time": 1700000000, "content": "first-msg"}])
+            db = self._fake_db(msg_db)
+
+            res1 = core._export_chat_impl(
+                out_root=out_root,
+                db=db,
+                contact={"username": "wxid_client", "name": "客户A"},
+                overwrite_existing=False,
+            )
+            self.assertEqual(Path(res1["output_dir"]), (out_root / "客户A").resolve())
+
+            # Add 2nd message and run incremental with overwrite_existing=False -> delta_* folder.
+            self._create_msg_db(
+                msg_db,
+                [
+                    {"local_id": 1, "sort_seq": 100, "create_time": 1700000000, "content": "first-msg"},
+                    {"local_id": 2, "sort_seq": 200, "create_time": 1700000100, "content": "second-delta"},
+                ],
+            )
+            res_delta = core._export_chat_impl(
+                out_root=out_root,
+                db=db,
+                contact={"username": "wxid_client", "name": "客户A"},
+                incremental=True,
+                overwrite_existing=False,
+            )
+            self.assertTrue(Path(res_delta["output_dir"]).name.startswith("delta_"))
+            self.assertNotIn("second-delta", Path(res1["txt"]).read_text(encoding="utf-8-sig"))
+
+            # Run full again with overwrite_existing=False -> creates full_* subfolder without overwriting res1.
+            res2 = core._export_chat_impl(
+                out_root=out_root,
+                db=db,
+                contact={"username": "wxid_client", "name": "客户A"},
+                overwrite_existing=False,
+            )
+            self.assertTrue(Path(res2["output_dir"]).name.startswith("full_"))
+            self.assertTrue(Path(res1["txt"]).is_file())
 
 
 if __name__ == "__main__":

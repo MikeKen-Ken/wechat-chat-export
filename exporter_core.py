@@ -2608,6 +2608,106 @@ def _emit_pct(progress_pct, done: int, total: int):
         pass
 
 
+def _rmtree_force(path: Path):
+    """Recursively delete a directory tree, clearing Windows ReadOnly attributes first."""
+    def _on_err(func, p, _exc_info):
+        try:
+            _ensure_writable(Path(p))
+            func(p)
+        except OSError:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onerror=_on_err)
+
+
+def _cleanup_stale_full_export_artifacts(
+    chat_dir: Path,
+    *,
+    keep_compact: bool,
+    keep_ai_parts: bool,
+    enabled_media_kinds: set[str],
+    final_messages: list[dict],
+) -> int:
+    """Remove obsolete delta_*/range_*/full_*/merged/orphan media after a full overwrite succeeds."""
+    removed = 0
+    for child in list(chat_dir.iterdir()):
+        name = child.name
+        if child.is_dir():
+            if name.startswith(("delta_", "range_", "full_")):
+                try:
+                    _rmtree_force(child)
+                    removed += 1
+                except OSError:
+                    pass
+        elif child.is_file():
+            if name.startswith("chat_merged_") or (
+                name.startswith("chat_full_for_llm") and "_part" in name and name.endswith(".txt")
+            ):
+                try:
+                    _ensure_writable(child)
+                    child.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+
+    if not keep_ai_parts:
+        parts_dir = chat_dir / "ai_parts"
+        if parts_dir.is_dir():
+            try:
+                _rmtree_force(parts_dir)
+                removed += 1
+            except OSError:
+                pass
+
+    if not keep_compact:
+        compact_p = chat_dir / "chat_full_for_llm_compact.txt"
+        if compact_p.is_file():
+            try:
+                _ensure_writable(compact_p)
+                compact_p.unlink()
+                removed += 1
+            except OSError:
+                pass
+
+    if enabled_media_kinds:
+        referenced: set[Path] = set()
+        for msg in final_messages:
+            med = msg.get("media")
+            if not isinstance(med, dict) or not med.get("available"):
+                continue
+            for key in ("path", "silk_path"):
+                rel = med.get(key)
+                if rel:
+                    try:
+                        referenced.add((chat_dir / Path(rel)).resolve())
+                    except OSError:
+                        pass
+
+        kind_dirs = {
+            "image": chat_dir / "media" / "images",
+            "file": chat_dir / "media" / "files",
+            "voice": chat_dir / "media" / "voices",
+            "video": chat_dir / "media" / "videos",
+        }
+        for kind in enabled_media_kinds:
+            mdir = kind_dirs.get(kind)
+            if mdir is None or not mdir.is_dir():
+                continue
+            for item in list(mdir.iterdir()):
+                if not item.is_file():
+                    continue
+                try:
+                    if item.resolve() not in referenced:
+                        _ensure_writable(item)
+                        item.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+
+    return removed
+
+
 def _export_chat_impl(
     keyword: str | None = None,
     out_root="exports",
@@ -2633,6 +2733,7 @@ def _export_chat_impl(
     split_chars: int = 0,
     cancel_event=None,
     progress_pct=None,
+    overwrite_existing: bool = True,
 ):
     def log(msg):
         if progress:
@@ -2707,6 +2808,7 @@ def _export_chat_impl(
         start_date=start_date,
         end_date=end_date,
         incremental=incremental,
+        overwrite_existing=overwrite_existing,
     )
     if total_rows_override is not None:
         plan.total_rows = total_rows_override
@@ -3173,7 +3275,7 @@ def _export_chat_impl(
     final_sender_counts = dict(sender_counts)
     merged_from_existing = False
 
-    if plan.mode == "incremental" and json_path.is_file():
+    if plan.mode == "incremental" and overwrite_existing and json_path.is_file():
         try:
             existing_data = json.loads(json_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -3290,6 +3392,35 @@ def _export_chat_impl(
 
     if plan.should_update_watermark and watermark_after is not None:
         save_watermark(out_root, username, watermark_after)
+
+    if overwrite_existing and plan.mode == "full":
+        enabled_kinds = set()
+        if export_images:
+            enabled_kinds.add("image")
+        if export_files:
+            enabled_kinds.add("file")
+        if export_voices:
+            enabled_kinds.add("voice")
+        if export_videos:
+            enabled_kinds.add("video")
+        cleaned_items = _cleanup_stale_full_export_artifacts(
+            chat_dir,
+            keep_compact=bool(compact_txt_path),
+            keep_ai_parts=bool(chunk_files),
+            enabled_media_kinds=enabled_kinds,
+            final_messages=final_messages,
+        )
+        if cleaned_items:
+            log(f"已清理旧导出残留：{cleaned_items} 项（仅保留本次最新全量结果）。")
+    elif overwrite_existing and plan.mode == "incremental":
+        if not chunk_files and (chat_dir / "ai_parts").is_dir():
+            _rmtree_force(chat_dir / "ai_parts")
+        if not compact_txt_path and (chat_dir / "chat_full_for_llm_compact.txt").is_file():
+            try:
+                _ensure_writable(chat_dir / "chat_full_for_llm_compact.txt")
+                (chat_dir / "chat_full_for_llm_compact.txt").unlink()
+            except OSError:
+                pass
 
     if plan.mode == "incremental" and merged_from_existing:
         log(f"增量追加完成：本次新增 {added_count} 条，已更新原文件（当前共 {len(final_messages)} 条消息）")
@@ -3610,6 +3741,7 @@ def _export_all_chats_impl(
     split_chars: int = 0,
     cancel_event=None,
     progress_pct=None,
+    overwrite_existing: bool = True,
 ):
     def log(message):
         if progress:
@@ -3707,6 +3839,7 @@ def _export_all_chats_impl(
                     llm_compact=llm_compact,
                     split_chars=split_chars,
                     cancel_event=cancel_event,
+                    overwrite_existing=overwrite_existing,
                 )
             except ExportCancelledError:
                 raise
@@ -3813,6 +3946,7 @@ def export_all_chats(
     split_chars: int = 0,
     cancel_event=None,
     progress_pct=None,
+    overwrite_existing: bool = True,
 ):
     """Export all reliably identified local private/group conversations."""
     parse_date_range(start_date, end_date)
@@ -3858,6 +3992,7 @@ def export_all_chats(
                 split_chars=split_chars,
                 cancel_event=cancel_event,
                 progress_pct=progress_pct,
+                overwrite_existing=overwrite_existing,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -3893,6 +4028,7 @@ def export_chat(
     cancel_event=None,
     progress_pct=None,
     contact: dict | None = None,
+    overwrite_existing: bool = True,
 ):
     parse_date_range(start_date, end_date)
     # 导出前顺便清理本项目上次异常退出留下、且已确认失效的工作目录。
@@ -3934,6 +4070,7 @@ def export_chat(
                 split_chars=split_chars,
                 cancel_event=cancel_event,
                 progress_pct=progress_pct,
+                overwrite_existing=overwrite_existing,
             )
     except BaseException:
         # KeyboardInterrupt / SystemExit 也先尽力删除本次敏感工作目录，再原样抛出。

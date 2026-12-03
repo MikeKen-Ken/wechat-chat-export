@@ -132,6 +132,13 @@ if __name__ == "__main__":
         action="store_true",
         help="仅导出上次断点之后的新增消息，直接追加更新到原 chat_full_* 文件",
     )
+    p.add_argument(
+        "--no-overwrite",
+        dest="overwrite_existing",
+        action="store_false",
+        default=True,
+        help="保留历史快照：全量导出另建 full_* 目录，增量导出另建 delta_* 目录（默认直接覆盖/更新原导出）",
+    )
     a = p.parse_args()
 
     if a.limit is not None and a.limit <= 0:
@@ -209,6 +216,7 @@ if __name__ == "__main__":
             retranscribe=a.retranscribe,
             llm_compact=a.llm_compact,
             split_chars=a.split_chars,
+            overwrite_existing=a.overwrite_existing,
         )
         print(
             f"可可靠识别会话 {result['discovered_total']}，"
@@ -256,6 +264,7 @@ if __name__ == "__main__":
         retranscribe=a.retranscribe,
         llm_compact=a.llm_compact,
         split_chars=a.split_chars,
+        overwrite_existing=a.overwrite_existing,
     )
     if result.get("no_new_messages"):
         print("没有新增消息，跳过本次增量导出。")
