@@ -622,13 +622,27 @@ class App(tk.Tk):
             state="readonly",
             width=22,
         )
-        self.split_combo.pack(side="left", padx=(4, 0))
+        self.split_combo.pack(side="left", padx=(4, 12))
         split_tip = (
             "聊几个月的长记录容易超出 AI 上下文上限：默认“每5万字一段”会在 ai_parts/ 下按整天日期拆成多个文件并附带目录索引，\n"
             "如果记录短于 5 万字则不会多拆文件；也可按自然月拆分或选不分段。"
         )
         _ToolTip(split_lbl, split_tip)
         _ToolTip(self.split_combo, split_tip)
+
+        self.overwrite_var = tk.BooleanVar(value=bool(self._settings.get("overwrite_existing", True)))
+        overwrite_cb = ttk.Checkbutton(
+            llm_row,
+            text="覆盖旧导出（不留多份）",
+            variable=self.overwrite_var,
+        )
+        overwrite_cb.pack(side="left")
+        _ToolTip(
+            overwrite_cb,
+            "默认勾选：重新导「全部记录」成功后会覆盖旧文件并自动清理遗留的 delta_*/range_* 文件夹；\n"
+            "「仅导出新增」也会直接追加更新原文件。\n"
+            "取消勾选：每次都会新建独立时间戳文件夹保留历史多份。",
+        )
 
         ttk.Label(
             pad,
@@ -925,6 +939,7 @@ class App(tk.Tk):
                 "retranscribe": self.retranscribe_var.get(),
                 "llm_compact": self.llm_compact_var.get(),
                 "split_chars": self._selected_split_chars(),
+                "overwrite_existing": self.overwrite_var.get(),
                 "recent_chats": self._recent_chats,
             })
         except Exception:
@@ -1023,7 +1038,9 @@ class App(tk.Tk):
             "4. 重新识别语音：\n"
             "   平时不勾选（会直接复用历史缓存，几秒完成）；只有改了专有词或换了识别模型，想把旧语音重听一遍时才勾选。\n\n"
             "5. 生成 AI 精简版 TXT & 长记录自动分段：\n"
-            "   默认已为您开启 AI 最佳实践：输出更省字数的 *_for_llm_compact.txt，并在超出 5 万字时在 ai_parts/ 下按整天日期自动拆分并生成「00_索引_发给AI先看这个.md」。",
+            "   默认已为您开启 AI 最佳实践：输出更省字数的 *_for_llm_compact.txt，并在超出 5 万字时在 ai_parts/ 下按整天日期自动拆分并生成「00_索引_发给AI先看这个.md」。\n\n"
+            "6. 覆盖旧导出（不留多份）：\n"
+            "   默认勾选。重导全部时会在新结果写入成功后清理旧的 delta_*/range_* 残留；取消勾选则每次新建独立文件夹保存多份快照。",
             parent=self,
         )
 
@@ -1301,6 +1318,7 @@ class App(tk.Tk):
                 self._selected_split_chars(),
                 self.cancel_event,
                 contact,
+                self.overwrite_var.get(),
             ),
             daemon=True,
         )
@@ -1358,6 +1376,7 @@ class App(tk.Tk):
                 self.llm_compact_var.get(),
                 self._selected_split_chars(),
                 self.cancel_event,
+                self.overwrite_var.get(),
             ),
             daemon=True,
         )
@@ -1402,6 +1421,7 @@ class App(tk.Tk):
         split_chars=0,
         cancel_event=None,
         contact=None,
+        overwrite_existing=True,
     ):
         try:
             result = export_chat(
@@ -1425,6 +1445,7 @@ class App(tk.Tk):
                 cancel_event=cancel_event,
                 progress_pct=lambda p: self.q.put(("pct", p)),
                 contact=contact,
+                overwrite_existing=overwrite_existing,
             )
             self.q.put(("done", result))
         except ExportCancelledError as exc:
@@ -1450,6 +1471,7 @@ class App(tk.Tk):
         llm_compact=False,
         split_chars=0,
         cancel_event=None,
+        overwrite_existing=True,
     ):
         try:
             result = export_all_chats(
@@ -1471,6 +1493,7 @@ class App(tk.Tk):
                 split_chars=split_chars,
                 cancel_event=cancel_event,
                 progress_pct=lambda p: self.q.put(("pct", p)),
+                overwrite_existing=overwrite_existing,
             )
             self.q.put(("all_done", result))
         except ExportCancelledError as exc:

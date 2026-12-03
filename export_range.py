@@ -40,6 +40,7 @@ class ExportPlan:
     should_update_watermark: bool
     scope_label: str
     empty_reason: str | None = None
+    overwrite_existing: bool = True
 
 
 def normalize_row_timestamp(ts) -> int | None:
@@ -315,8 +316,25 @@ def _range_folder_name(date_range: DateRangeSpec) -> str:
     return f"range_until_{_slug_part(date_range.end_date or '')}"
 
 
+def _unique_prefixed_dir(base_chat_dir: Path, prefix: str, now: datetime) -> Path:
+    stem = f"{prefix}_{now.strftime('%Y%m%d_%H%M%S')}"
+    candidate = base_chat_dir / stem
+    if not candidate.exists():
+        return candidate
+    suffix = 2
+    while True:
+        candidate = base_chat_dir / f"{stem}_{suffix}"
+        if not candidate.exists():
+            return candidate
+        suffix += 1
+
+
 def _unique_delta_dir(base_chat_dir: Path, now: datetime) -> Path:
-    stem = f"delta_{now.strftime('%Y%m%d_%H%M%S')}"
+    return _unique_prefixed_dir(base_chat_dir, "delta", now)
+
+
+def _unique_range_dir(base_chat_dir: Path, date_range: DateRangeSpec) -> Path:
+    stem = _range_folder_name(date_range)
     candidate = base_chat_dir / stem
     if not candidate.exists():
         return candidate
@@ -345,6 +363,7 @@ def plan_export_scope(
     start_date: str | None = None,
     end_date: str | None = None,
     incremental: bool = False,
+    overwrite_existing: bool = True,
     now: datetime | None = None,
 ) -> ExportPlan:
     """Compute filtered rows, output folder, and watermark policy for an export run."""
@@ -367,46 +386,69 @@ def plan_export_scope(
             if date_range is not None
             else f"增量导出（{baseline_desc}）"
         )
+        if overwrite_existing:
+            target_dir = base_chat_dir
+            file_prefix = "chat_full"
+        else:
+            target_dir = _unique_delta_dir(base_chat_dir, ref_now)
+            file_prefix = "chat_delta"
         return ExportPlan(
             mode="incremental",
             rows=filtered,
             total_rows=total_rows,
-            target_dir=base_chat_dir,
-            file_prefix="chat_full",
+            target_dir=target_dir,
+            file_prefix=file_prefix,
             date_range=date_range,
             watermark_before=watermark_before,
             should_update_watermark=(end_date is None or not str(end_date).strip()),
             scope_label=scope_label,
             empty_reason=None if filtered else "no_new_messages",
+            overwrite_existing=bool(overwrite_existing),
         )
 
     if date_range is not None:
         filtered = filter_rows_by_date(rows, date_range)
         scope_label = f"按日期导出（{_describe_date_range(date_range)}）"
+        target_dir = (
+            base_chat_dir / _range_folder_name(date_range)
+            if overwrite_existing
+            else _unique_range_dir(base_chat_dir, date_range)
+        )
         return ExportPlan(
             mode="range",
             rows=filtered,
             total_rows=total_rows,
-            target_dir=base_chat_dir / _range_folder_name(date_range),
+            target_dir=target_dir,
             file_prefix="chat_range",
             date_range=date_range,
             watermark_before=None,
             should_update_watermark=False,
             scope_label=scope_label,
             empty_reason=None if filtered else "no_matching_messages",
+            overwrite_existing=bool(overwrite_existing),
         )
 
+    has_existing_full = (
+        (base_chat_dir / "chat_full_parsed.json").exists()
+        or (base_chat_dir / "chat_full_for_llm.txt").exists()
+    )
+    target_dir = (
+        base_chat_dir
+        if overwrite_existing or not has_existing_full
+        else _unique_prefixed_dir(base_chat_dir, "full", ref_now)
+    )
     return ExportPlan(
         mode="full",
         rows=list(rows),
         total_rows=total_rows,
-        target_dir=base_chat_dir,
+        target_dir=target_dir,
         file_prefix="chat_full",
         date_range=None,
         watermark_before=None,
         should_update_watermark=True,
         scope_label="全部记录",
         empty_reason=None,
+        overwrite_existing=bool(overwrite_existing),
     )
 
 

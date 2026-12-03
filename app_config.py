@@ -24,6 +24,7 @@ DEFAULT_SETTINGS = {
     "retranscribe": False,
     "llm_compact": True,
     "split_chars": 50000,
+    "overwrite_existing": True,
     "recent_chats": [],
 }
 
