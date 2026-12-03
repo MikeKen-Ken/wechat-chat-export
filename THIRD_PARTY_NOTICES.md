@@ -64,17 +64,19 @@ Models are not bundled in the repository or downloaded silently. When the
 user enables local voice transcription for the first time, the application
 asks for confirmation before downloading the selected model:
 
-1. **Qwen3-ASR 0.6B INT8** (default, supports hotwords)  
+1. **Qwen3-ASR 1.7B (optional external GPU runtime)**  
+   https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B (Apache 2.0, runs via external PyTorch + `qwen-asr` subprocess when configured by user)
+2. **Qwen3-ASR 0.6B INT8** (built-in CPU default, supports hotwords)  
    https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2  
    Verified `conv_frontend.onnx` SHA-256: `d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e`  
    Verified `encoder.int8.onnx` SHA-256: `60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9`  
    Verified `decoder.int8.onnx` SHA-256: `4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771`
-2. **FireRedASR2-AED INT8**  
+3. **FireRedASR2-AED INT8**  
    https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2  
    Verified `encoder.int8.onnx` SHA-256: `54048d66b6e8f3c80ea7ce95efe794587b0fd81d7271651d0decd3803852ae82`  
    Verified `decoder.int8.onnx` SHA-256: `b840ce7196ae4a14d05ae84bbf56082b6b61ccec5610fda907dddbcea37354ff`  
    Verified `tokens.txt` SHA-256: `1bc613de2112d257e61a349c3e72d1b1a9cf19c33d3ca954197ad2171e5ea07b`
-3. **SenseVoice Small Int8 model**  
+4. **SenseVoice Small Int8 model**  
    https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2  
    Verified `model.int8.onnx` SHA-256: `c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51`
 

@@ -2124,9 +2124,13 @@ def _local_asr_runtime_status():
     return asr_engine.local_asr_runtime_status()
 
 
-def local_asr_status(model_id: str | None = None):
+def local_asr_status(model_id: str | None = None, gpu_engine_dir: str | None = None):
     """供 GUI/CLI 在开始导出前检查本地语音识别。"""
-    return asr_engine.local_asr_status(model_id, runtime_resource_fn=_runtime_resource)
+    return asr_engine.local_asr_status(
+        model_id,
+        runtime_resource_fn=_runtime_resource,
+        gpu_engine_dir=gpu_engine_dir,
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -2147,12 +2151,14 @@ def _create_local_asr_recognizer(
     model_id: str | None = None,
     hotwords: str = "",
     num_threads: int | None = None,
+    gpu_engine_dir: str | None = None,
 ):
     return asr_engine.create_local_asr_recognizer(
         model_id,
         hotwords=hotwords,
         num_threads=num_threads,
         runtime_resource_fn=_runtime_resource,
+        gpu_engine_dir=gpu_engine_dir,
     )
 
 
@@ -2734,6 +2740,7 @@ def _export_chat_impl(
     cancel_event=None,
     progress_pct=None,
     overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
 ):
     def log(msg):
         if progress:
@@ -2743,7 +2750,13 @@ def _export_chat_impl(
         export_voices = True
 
     date_spec = parse_date_range(start_date, end_date)
-    selected_asr_model = asr_engine.normalize_model_id(asr_model)
+    if asr_model:
+        selected_asr_model = asr_engine.normalize_model_id(asr_model)
+    else:
+        selected_asr_model = asr_engine.default_asr_model(
+            gpu_engine_dir=gpu_engine_dir,
+            runtime_resource_fn=_runtime_resource,
+        )
     norm_hotwords = asr_engine.normalize_hotwords(asr_hotwords)
 
     _check_cancelled(cancel_event)
@@ -2997,33 +3010,49 @@ def _export_chat_impl(
         asr_cache_dirty = False
         asr_unsaved_count = 0
         asr_failures = Counter()
+        own_asr_recognizer = False
         if transcribe_voices and voice_rows_exist:
-            ok, reason = local_asr_status(selected_asr_model)
+            ok, reason = local_asr_status(selected_asr_model, gpu_engine_dir=gpu_engine_dir)
             if not ok:
                 raise RuntimeError(
                     reason
                     + "。请先安装本地语音识别模型后重新导出。"
                 )
-            model_short = asr_engine.ASR_MODELS[selected_asr_model]["short_name"]
-            asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords)
+            model_spec = asr_engine.ASR_MODELS[selected_asr_model]
+            model_short = model_spec["short_name"]
+            asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords, str(gpu_engine_dir or ""))
             if asr_bundle_key in cache:
                 asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
                 log(f"复用已加载的 {model_short} 本地语音识别模型。")
             else:
-                threads = asr_engine.default_asr_threads()
-                log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
-                asr_recognizer = _create_local_asr_recognizer(
-                    selected_asr_model,
-                    hotwords=norm_hotwords,
-                    num_threads=threads,
-                )
+                if model_spec.get("backend") == "gpu_worker":
+                    log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
+                    asr_recognizer = _create_local_asr_recognizer(
+                        selected_asr_model,
+                        hotwords=norm_hotwords,
+                        gpu_engine_dir=gpu_engine_dir,
+                    )
+                    gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
+                    vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
+                    log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
+                else:
+                    threads = asr_engine.default_asr_threads()
+                    log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
+                    asr_recognizer = _create_local_asr_recognizer(
+                        selected_asr_model,
+                        hotwords=norm_hotwords,
+                        num_threads=threads,
+                    )
+                    log("本地语音识别已就绪。")
                 asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
-                cache[asr_bundle_key] = (
-                    asr_recognizer,
-                    asr_cache_path,
-                    asr_cache,
-                )
-                log("本地语音识别已就绪。")
+                if index_cache is not None:
+                    cache[asr_bundle_key] = (
+                        asr_recognizer,
+                        asr_cache_path,
+                        asr_cache,
+                    )
+                else:
+                    own_asr_recognizer = True
 
         image_dir = chat_dir / "media" / "images"
         file_dir = chat_dir / "media" / "files"
@@ -3192,7 +3221,7 @@ def _export_chat_impl(
                                 if dec_reason:
                                     voice_failures[dec_reason] += 1
 
-            # Stage 3: Local ASR transcription with periodic checkpointing.
+            # Stage 3: Local ASR transcription with periodic checkpointing & batch GPU support.
             asr_targets = [
                 (msg, media)
                 for msg, media in voice_entries
@@ -3200,9 +3229,10 @@ def _export_chat_impl(
             ]
             if asr_targets:
                 log(f"正在进行本地语音转文字（待处理 {len(asr_targets)} 条）…")
+
+            uncached_items: list[tuple[int, dict, dict, str]] = []
             for asr_idx, (msg, media) in enumerate(asr_targets, 1):
                 _check_cancelled(cancel_event)
-                _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
                 if media.get("decoded") and str(media.get("path") or "").lower().endswith(".wav"):
                     voice_sha = media.get("voice_sha256") or ""
                     cached = None if retranscribe else asr_engine.lookup_asr_cache(
@@ -3219,42 +3249,82 @@ def _export_chat_impl(
                         media_stats["voice_transcripts"] += 1
                         media_stats["voice_transcripts_local"] += 1
                         media_stats["voice_transcripts_cached"] += 1
+                        _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
                     else:
-                        asr_text, asr_reason = _transcribe_wav_local(
-                            asr_recognizer,
-                            Path(media["path"]),
-                        )
-                        if asr_text:
-                            msg["transcript"] = asr_text
-                            msg["transcript_source"] = "local_asr"
-                            media["transcript"] = asr_text
-                            media["transcript_source"] = "local_asr"
-                            media_stats["voice_transcripts"] += 1
-                            media_stats["voice_transcripts_local"] += 1
-                            cache_key = asr_engine.make_asr_cache_key(
-                                voice_sha,
-                                selected_asr_model,
-                                norm_hotwords,
-                            )
-                            if cache_key:
-                                asr_cache[cache_key] = asr_text
-                                asr_cache_dirty = True
-                                asr_unsaved_count += 1
-                                if asr_unsaved_count >= 25 and asr_cache_path:
-                                    _save_asr_cache(asr_cache_path, asr_cache)
-                                    asr_unsaved_count = 0
-                                    asr_cache_dirty = False
-                        else:
-                            media_stats["voice_transcripts_failed"] += 1
-                            asr_failures[asr_reason or "未知识别错误"] += 1
+                        uncached_items.append((asr_idx, msg, media, voice_sha))
                 else:
                     media_stats["voice_transcripts_failed"] += 1
                     asr_failures["语音未成功转换为 WAV，无法进行本地识别"] += 1
+                    _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
 
-                if progress and asr_idx % 20 == 0:
-                    log(
-                        f"语音转文字进度：{asr_idx}/{len(asr_targets)}（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}）"
+            def _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason):
+                nonlocal asr_cache_dirty, asr_unsaved_count
+                if asr_text:
+                    msg["transcript"] = asr_text
+                    msg["transcript_source"] = "local_asr"
+                    media["transcript"] = asr_text
+                    media["transcript_source"] = "local_asr"
+                    media_stats["voice_transcripts"] += 1
+                    media_stats["voice_transcripts_local"] += 1
+                    cache_key = asr_engine.make_asr_cache_key(
+                        voice_sha,
+                        selected_asr_model,
+                        norm_hotwords,
                     )
+                    if cache_key:
+                        asr_cache[cache_key] = asr_text
+                        asr_cache_dirty = True
+                        asr_unsaved_count += 1
+                        if asr_unsaved_count >= 25 and asr_cache_path:
+                            _save_asr_cache(asr_cache_path, asr_cache)
+                            asr_unsaved_count = 0
+                            asr_cache_dirty = False
+                else:
+                    media_stats["voice_transcripts_failed"] += 1
+                    asr_failures[asr_reason or "未知识别错误"] += 1
+
+            use_batch_gpu = hasattr(asr_recognizer, "transcribe_batch") and uncached_items
+            if use_batch_gpu:
+                # Sort by WAV file size so clips of similar length batch together without padding waste.
+                def _wav_size(item):
+                    try:
+                        return Path(item[2]["path"]).stat().st_size
+                    except OSError:
+                        return 0
+
+                sorted_uncached = sorted(uncached_items, key=_wav_size)
+                batch_size = 2
+                processed_uncached = 0
+                for start_i in range(0, len(sorted_uncached), batch_size):
+                    _check_cancelled(cancel_event)
+                    batch = sorted_uncached[start_i:start_i + batch_size]
+                    wav_paths = [Path(item[2]["path"]) for item in batch]
+                    batch_res = asr_recognizer.transcribe_batch(wav_paths)
+                    for (_idx, msg, media, voice_sha), (asr_text, asr_reason) in zip(batch, batch_res):
+                        _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
+                        processed_uncached += 1
+                        done_total = media_stats["voice_transcripts_cached"] + processed_uncached
+                        _emit_pct(progress_pct, total_rows_n + done_total, total_rows_n + len(asr_targets))
+                        if progress and done_total % 20 == 0:
+                            log(
+                                f"语音转文字进度：{done_total}/{len(asr_targets)}"
+                                f"（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}）"
+                            )
+            else:
+                for step_i, (_idx, msg, media, voice_sha) in enumerate(uncached_items, 1):
+                    _check_cancelled(cancel_event)
+                    asr_text, asr_reason = _transcribe_wav_local(
+                        asr_recognizer,
+                        Path(media["path"]),
+                    )
+                    _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
+                    done_total = media_stats["voice_transcripts_cached"] + step_i
+                    _emit_pct(progress_pct, total_rows_n + done_total, total_rows_n + len(asr_targets))
+                    if progress and done_total % 20 == 0:
+                        log(
+                            f"语音转文字进度：{done_total}/{len(asr_targets)}"
+                            f"（已识别 {media_stats['voice_transcripts_local']}，缓存 {media_stats['voice_transcripts_cached']}）"
+                        )
 
             for msg, media in voice_entries:
                 media.pop("wav_target", None)
@@ -3262,6 +3332,11 @@ def _export_chat_impl(
         finally:
             if transcribe_voices and asr_cache_dirty and asr_cache_path:
                 _save_asr_cache(asr_cache_path, asr_cache)
+            if own_asr_recognizer and hasattr(asr_recognizer, "close"):
+                try:
+                    asr_recognizer.close()
+                except Exception:
+                    pass
             if own_voice_session is not None:
                 own_voice_session.close()
 
@@ -3742,6 +3817,7 @@ def _export_all_chats_impl(
     cancel_event=None,
     progress_pct=None,
     overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
 ):
     def log(message):
         if progress:
@@ -3840,6 +3916,7 @@ def _export_all_chats_impl(
                     split_chars=split_chars,
                     cancel_event=cancel_event,
                     overwrite_existing=overwrite_existing,
+                    gpu_engine_dir=gpu_engine_dir,
                 )
             except ExportCancelledError:
                 raise
@@ -3887,6 +3964,14 @@ def _export_all_chats_impl(
 
             results.append(entry)
     finally:
+        for k, val in list(index_cache.items()):
+            if isinstance(k, tuple) and len(k) >= 1 and k[0] == "asr_bundle" and isinstance(val, tuple) and val:
+                rec = val[0]
+                if hasattr(rec, "close"):
+                    try:
+                        rec.close()
+                    except Exception:
+                        pass
         if batch_voice_session is not None:
             batch_voice_session.close()
 
@@ -3947,6 +4032,7 @@ def export_all_chats(
     cancel_event=None,
     progress_pct=None,
     overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
 ):
     """Export all reliably identified local private/group conversations."""
     parse_date_range(start_date, end_date)
@@ -3993,6 +4079,7 @@ def export_all_chats(
                 cancel_event=cancel_event,
                 progress_pct=progress_pct,
                 overwrite_existing=overwrite_existing,
+                gpu_engine_dir=gpu_engine_dir,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -4029,6 +4116,7 @@ def export_chat(
     progress_pct=None,
     contact: dict | None = None,
     overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
 ):
     parse_date_range(start_date, end_date)
     # 导出前顺便清理本项目上次异常退出留下、且已确认失效的工作目录。
@@ -4071,6 +4159,7 @@ def export_chat(
                 cancel_event=cancel_event,
                 progress_pct=progress_pct,
                 overwrite_existing=overwrite_existing,
+                gpu_engine_dir=gpu_engine_dir,
             )
     except BaseException:
         # KeyboardInterrupt / SystemExit 也先尽力删除本次敏感工作目录，再原样抛出。
