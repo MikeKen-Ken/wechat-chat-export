@@ -417,7 +417,7 @@ class App(tk.Tk):
         llm_row = ttk.Frame(pad)
         llm_row.grid(row=9, column=0, sticky="ew", pady=(4, 2))
         ttk.Label(llm_row, text="AI 阅读优化：").pack(side="left")
-        self.llm_compact_var = tk.BooleanVar(value=bool(self._settings.get("llm_compact", False)))
+        self.llm_compact_var = tk.BooleanVar(value=bool(self._settings.get("llm_compact", True)))
         compact_cb = ttk.Checkbutton(
             llm_row,
             text="生成 AI 精简版 TXT",
