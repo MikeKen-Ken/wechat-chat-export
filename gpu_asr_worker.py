@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import warnings
@@ -13,6 +14,8 @@ from pathlib import Path
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 warnings.filterwarnings("ignore")
 
 # Keep raw stdout exclusively for NDJSON responses; route noisy library prints to stderr.
@@ -31,11 +34,19 @@ def _clean_text(text: str) -> str:
 
 def _load_model(model_dir: str, device: str, max_new_tokens: int):
     import torch
+    try:
+        from transformers.utils import logging as hf_logging
+        hf_logging.set_verbosity_error()
+    except Exception:
+        pass
     from qwen_asr import Qwen3ASRModel
 
     use_cuda = device.startswith("cuda") and torch.cuda.is_available()
     actual_device = device if use_cuda else "cpu"
     dtype = torch.bfloat16 if use_cuda else torch.float32
+    if use_cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     with contextlib.redirect_stdout(sys.stderr):
         try:
@@ -53,6 +64,16 @@ def _load_model(model_dir: str, device: str, max_new_tokens: int):
                 device_map=actual_device,
                 max_new_tokens=max_new_tokens,
             )
+
+    for holder in (getattr(model, "model", None), getattr(getattr(model, "model", None), "thinker", None)):
+        try:
+            gc = getattr(holder, "generation_config", None)
+            if gc is not None and getattr(gc, "do_sample", None) is False:
+                gc.temperature = None
+                gc.top_p = None
+                gc.top_k = None
+        except Exception:
+            pass
 
     gpu_name = "CPU"
     vram_total_mb = 0
@@ -72,10 +93,49 @@ def _load_model(model_dir: str, device: str, max_new_tokens: int):
     return model, torch, actual_device, gpu_name, vram_total_mb, vram_free_mb
 
 
-def _transcribe_one(model, wav_path: str, context: str) -> tuple[str, str | None]:
+def _cuda_available(torch) -> bool:
+    cuda = getattr(torch, "cuda", None)
+    return bool(cuda is not None and callable(getattr(cuda, "is_available", None)) and cuda.is_available())
+
+
+def _inference_ctx(torch):
+    fn = getattr(torch, "inference_mode", None)
+    if callable(fn):
+        return fn()
+    return contextlib.nullcontext()
+
+
+def _load_wav_16k(wav_path: str):
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            res = model.transcribe(audio=wav_path, language=None, context=context or "")
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import resample_poly
+
+        audio, sr = sf.read(wav_path, dtype="float32", always_2d=False)
+        audio = np.asarray(audio, dtype=np.float32)
+        if audio.size == 0:
+            return wav_path
+        if audio.ndim > 1:
+            if audio.shape[0] <= 8 and audio.shape[1] > audio.shape[0]:
+                audio = audio.T
+            audio = audio.mean(axis=-1).astype(np.float32)
+        sr_int = int(sr)
+        if sr_int != 16000 and sr_int > 0:
+            g = math.gcd(sr_int, 16000)
+            audio = resample_poly(audio, 16000 // g, sr_int // g).astype(np.float32)
+        peak = float(np.max(np.abs(audio)))
+        if peak > 1.0:
+            audio = audio / peak
+        audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
+        return (audio, 16000)
+    except Exception:
+        return wav_path
+
+
+def _transcribe_one(model, torch, audio_item, context: str) -> tuple[str, str | None]:
+    try:
+        with _inference_ctx(torch), contextlib.redirect_stdout(sys.stderr):
+            res = model.transcribe(audio=audio_item, language=None, context=context or "")
         item = res[0] if isinstance(res, list) and res else res
         txt = _clean_text(getattr(item, "text", "") or "")
         if not txt:
@@ -85,38 +145,40 @@ def _transcribe_one(model, wav_path: str, context: str) -> tuple[str, str | None
         return "", f"GPU 语音识别失败：{type(exc).__name__}: {exc}"
 
 
-def _transcribe_batch(model, torch, wavs: list[str], context: str) -> list[dict]:
-    if not wavs:
+def _run_batch(model, torch, items: list, context: str) -> list[dict]:
+    if not items:
         return []
-    if len(wavs) == 1:
-        txt, err = _transcribe_one(model, wavs[0], context)
+    if len(items) == 1:
+        txt, err = _transcribe_one(model, torch, items[0], context)
+        if err and "OutOfMemory" in err and _cuda_available(torch):
+            torch.cuda.empty_cache()
+            txt, err = _transcribe_one(model, torch, items[0], context)
         return [{"text": txt, "error": err}]
 
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            res = model.transcribe(audio=wavs, language=None, context=context or "")
-        if isinstance(res, list) and len(res) == len(wavs):
+        with _inference_ctx(torch), contextlib.redirect_stdout(sys.stderr):
+            res = model.transcribe(audio=items, language=None, context=context or "")
+        if isinstance(res, list) and len(res) == len(items):
             out = []
             for item in res:
                 txt = _clean_text(getattr(item, "text", "") or "")
                 out.append({"text": txt, "error": None if txt else "GPU 语音识别未返回文字"})
             return out
     except Exception as exc:
-        if torch.cuda.is_available():
+        if _cuda_available(torch):
             torch.cuda.empty_cache()
-        sys.stderr.write(f"Batch fallback to single due to: {type(exc).__name__}: {exc}\n")
+        sys.stderr.write(f"Batch size {len(items)} failed, splitting: {type(exc).__name__}: {exc}\n")
         sys.stderr.flush()
 
-    results = []
-    for w in wavs:
-        if torch.cuda.is_available() and "oom" in w.lower():
-            pass
-        txt, err = _transcribe_one(model, w, context)
-        if err and "OutOfMemory" in err and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            txt, err = _transcribe_one(model, w, context)
-        results.append({"text": txt, "error": err})
-    return results
+    mid = len(items) // 2
+    return _run_batch(model, torch, items[:mid], context) + _run_batch(model, torch, items[mid:], context)
+
+
+def _transcribe_batch(model, torch, wavs: list[str], context: str) -> list[dict]:
+    if not wavs:
+        return []
+    preloaded = [_load_wav_16k(w) for w in wavs]
+    return _run_batch(model, torch, preloaded, context)
 
 
 def main():

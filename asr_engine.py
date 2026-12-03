@@ -2,6 +2,8 @@
 """Pluggable local ASR engine (Qwen3-ASR / FireRedASR2 / SenseVoice) and versioned cache."""
 from __future__ import annotations
 
+import atexit
+import collections
 import concurrent.futures
 import hashlib
 import json
@@ -14,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import weakref
 from pathlib import Path
 
 from app_config import load_settings, persistent_app_data_dir
@@ -612,6 +615,10 @@ class ExternalGPUASRRecognizer:
         self.hotwords = hotwords
         self._req_id = 0
         self._lock = threading.Lock()
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self._stderr_lock = threading.Lock()
+        self._closed = False
+        self._stderr_thread: threading.Thread | None = None
         self.device = device
         self.gpu_name = ""
         self.vram_total_mb = 0
@@ -637,11 +644,31 @@ class ExternalGPUASRRecognizer:
             bufsize=1,
             **_subprocess_no_window_kwargs(),
         )
+        # Continuously drain stderr so the worker never deadlocks on a full 4 KB pipe buffer.
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            daemon=True,
+            name="gpu-asr-stderr",
+        )
+        self._stderr_thread.start()
+
+        self_ref = weakref.ref(self)
+
+        def _atexit_close():
+            obj = self_ref()
+            if obj is not None:
+                obj.close()
+
+        self._atexit_fn = _atexit_close
+        atexit.register(_atexit_close)
+
         try:
             ready_line = self._proc.stdout.readline() if self._proc.stdout else ""
             if not ready_line:
-                err_tail = self._proc.stderr.read() if self._proc.stderr else ""
-                raise RuntimeError(f"GPU 引擎启动失败：{err_tail.strip()[-400:] or '无输出'}")
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1.5)
+                err_tail = self.stderr_tail(400)
+                raise RuntimeError(f"GPU 引擎启动失败：{err_tail or '无输出'}")
             info = json.loads(ready_line)
             if info.get("event") != "ready":
                 raise RuntimeError(info.get("error") or f"GPU 引擎返回异常：{info}")
@@ -653,12 +680,34 @@ class ExternalGPUASRRecognizer:
             self.close()
             raise
 
+    def _drain_stderr(self):
+        pipe = getattr(self._proc, "stderr", None)
+        if pipe is None:
+            return
+        try:
+            for line in pipe:
+                text = (line or "").rstrip("\r\n")
+                if text:
+                    with self._stderr_lock:
+                        self._stderr_lines.append(text)
+        except (OSError, ValueError):
+            pass
+
+    def stderr_tail(self, max_chars: int = 400) -> str:
+        with self._stderr_lock:
+            joined = "\n".join(self._stderr_lines).strip()
+        if max_chars > 0 and len(joined) > max_chars:
+            return joined[-max_chars:]
+        return joined
+
     def transcribe_batch(self, wav_paths: list[Path]) -> list[tuple[str, str | None]]:
         if not wav_paths:
             return []
         with self._lock:
             if self._proc.poll() is not None or not self._proc.stdin or not self._proc.stdout:
-                return [("", "GPU 推理进程已意外退出")] * len(wav_paths)
+                tail = self.stderr_tail(240)
+                msg = f"GPU 推理进程已意外退出（{tail}）" if tail else "GPU 推理进程已意外退出"
+                return [("", msg)] * len(wav_paths)
             self._req_id += 1
             payload = {
                 "id": self._req_id,
@@ -670,7 +719,11 @@ class ExternalGPUASRRecognizer:
                 self._proc.stdin.flush()
                 line = self._proc.stdout.readline()
                 if not line:
-                    return [("", "GPU 推理进程未返回结果")] * len(wav_paths)
+                    if self._stderr_thread is not None and self._proc.poll() is not None:
+                        self._stderr_thread.join(timeout=0.5)
+                    tail = self.stderr_tail(240)
+                    msg = f"GPU 推理进程未返回结果（{tail}）" if tail else "GPU 推理进程未返回结果"
+                    return [("", msg)] * len(wav_paths)
                 resp = json.loads(line)
                 items = resp.get("results") or []
                 out: list[tuple[str, str | None]] = []
@@ -689,6 +742,15 @@ class ExternalGPUASRRecognizer:
         return self.transcribe_batch([wav_path])[0]
 
     def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        atexit_fn = getattr(self, "_atexit_fn", None)
+        if atexit_fn is not None:
+            try:
+                atexit.unregister(atexit_fn)
+            except Exception:
+                pass
         proc = getattr(self, "_proc", None)
         if proc is None:
             return
@@ -699,6 +761,18 @@ class ExternalGPUASRRecognizer:
                 proc.wait(timeout=4)
         except Exception:
             pass
+        if proc.poll() is None and os.name == "nt":
+            # Kill the full process tree so uv launcher stubs cannot leave child GPU workers holding VRAM.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    **_subprocess_no_window_kwargs(),
+                )
+            except Exception:
+                pass
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -709,12 +783,23 @@ class ExternalGPUASRRecognizer:
                     proc.kill()
             except Exception:
                 pass
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        for pipe in (proc.stdin, proc.stdout):
             try:
                 if pipe:
                     pipe.close()
             except Exception:
                 pass
+        stderr_thread = getattr(self, "_stderr_thread", None)
+        if stderr_thread is not None:
+            try:
+                stderr_thread.join(timeout=1.5)
+            except Exception:
+                pass
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:
+            pass
 
     def __enter__(self):
         return self
