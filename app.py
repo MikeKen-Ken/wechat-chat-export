@@ -13,7 +13,13 @@ from tkinter import filedialog, messagebox, ttk
 import psutil
 
 from app_config import load_settings, record_recent_chat, save_settings
-from asr_engine import ASR_MODELS, DEFAULT_ASR_MODEL, default_asr_model, normalize_model_id
+from asr_engine import (
+    ASR_MODELS,
+    DEFAULT_ASR_MODEL,
+    close_all_active_gpu_recognizers,
+    default_asr_model,
+    normalize_model_id,
+)
 from export_range import estimate_incremental_window, list_export_history
 from exporter_core import (
     ExportCancelledError,
@@ -964,6 +970,10 @@ class App(tk.Tk):
         self._save_current_settings()
         if self.cancel_event is not None:
             self.cancel_event.set()
+        try:
+            close_all_active_gpu_recognizers(force=True)
+        except Exception:
+            pass
         self.destroy()
 
     def on_transcribe_toggle(self):
@@ -1229,7 +1239,8 @@ class App(tk.Tk):
         if transcribe_voices:
             asr_model = self._selected_asr_model_id()
             spec = ASR_MODELS[asr_model]
-            ok, reason = local_asr_status(asr_model)
+            gpu_dir = self._settings.get("gpu_engine_dir") or None
+            ok, reason = local_asr_status(asr_model, gpu_engine_dir=gpu_dir)
             if not ok:
                 if spec.get("backend") == "gpu_worker":
                     fallback = messagebox.askyesno(
@@ -1477,6 +1488,7 @@ class App(tk.Tk):
                 progress_pct=lambda p: self.q.put(("pct", p)),
                 contact=contact,
                 overwrite_existing=overwrite_existing,
+                gpu_engine_dir=self._settings.get("gpu_engine_dir") or None,
             )
             self.q.put(("done", result))
         except ExportCancelledError as exc:
@@ -1525,6 +1537,7 @@ class App(tk.Tk):
                 cancel_event=cancel_event,
                 progress_pct=lambda p: self.q.put(("pct", p)),
                 overwrite_existing=overwrite_existing,
+                gpu_engine_dir=self._settings.get("gpu_engine_dir") or None,
             )
             self.q.put(("all_done", result))
         except ExportCancelledError as exc:

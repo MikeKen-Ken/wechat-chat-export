@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 from export_range import _safe_int
 
@@ -155,13 +156,22 @@ def _chunk_date_bounds(chunk_text: str) -> tuple[str | None, str | None, int]:
     return unique_dates[0], unique_dates[-1], len(unique_dates)
 
 
+def _unlink_force(path: Path):
+    if path.exists():
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        path.unlink()
+
+
 def _clear_ai_parts_dir(parts_dir: Path):
     if not parts_dir.is_dir():
         return
     for item in parts_dir.iterdir():
         if item.is_file() and (item.suffix.lower() == ".txt" or item.name == "00_索引_发给AI先看这个.md"):
             try:
-                item.unlink()
+                _unlink_force(item)
             except OSError:
                 pass
 
@@ -262,7 +272,7 @@ def split_text_by_date_chunks(
     # Remove any legacy root-level *_part*.txt from earlier versions.
     for stale in text_path.parent.glob(f"{text_path.stem}_part*.txt"):
         try:
-            stale.unlink()
+            _unlink_force(stale)
         except OSError:
             pass
 

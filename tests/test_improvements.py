@@ -838,6 +838,148 @@ class ExternalGPUASRTests(unittest.TestCase):
         self.assertEqual(call_sizes, [8, 4, 2, 2, 4, 2, 2])
         self.assertEqual(results, [{"text": f"txt:clip_{i}.wav", "error": None} for i in range(8)])
 
+    def test_external_gpu_asr_timeout_on_stalled_stdout(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker_py = root / "stall_worker.py"
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            worker_py.write_text(
+                "import json, sys, time\n"
+                "sys.stdout.write(json.dumps({'event': 'ready', 'device': 'cuda:0', 'gpu_name': 'FakeGPU', 'vram_total_mb': 8192, 'vram_free_mb': 6000}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            rec = asr_engine.ExternalGPUASRRecognizer(
+                "qwen3_asr_1_7b_gpu",
+                Path(sys.executable),
+                worker_py,
+                model_dir,
+            )
+            t0 = time.monotonic()
+            res = rec.transcribe_batch([root / "a.wav", root / "b.wav"], timeout=0.6)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
+            self.assertEqual(len(res), 2)
+            for txt, err in res:
+                self.assertEqual(txt, "")
+                self.assertIn("超时", err or "")
+            self.assertTrue(rec._closed)
+            self.assertEqual(asr_engine.close_all_active_gpu_recognizers(), 0)
+
+    def test_external_gpu_asr_instant_cancel_mid_batch(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker_py = root / "slow_worker.py"
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            worker_py.write_text(
+                "import json, sys, time\n"
+                "sys.stdout.write(json.dumps({'event': 'ready', 'device': 'cuda:0', 'gpu_name': 'FakeGPU', 'vram_total_mb': 8192, 'vram_free_mb': 6000}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    if req.get('cmd') == 'quit':\n"
+                "        break\n"
+                "    time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            rec = asr_engine.ExternalGPUASRRecognizer(
+                "qwen3_asr_1_7b_gpu",
+                Path(sys.executable),
+                worker_py,
+                model_dir,
+            )
+            cancel_ev = threading.Event()
+            timer = threading.Timer(0.2, cancel_ev.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                res = rec.transcribe_batch([root / "a.wav"], cancel_event=cancel_ev, timeout=15.0)
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(res[0][0], "")
+            self.assertIn("取消", res[0][1] or "")
+            self.assertTrue(rec._closed)
+            self.assertEqual(asr_engine.close_all_active_gpu_recognizers(), 0)
+
+    def test_close_all_active_gpu_recognizers_cleans_registry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker_py = root / "idle_worker.py"
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            worker_py.write_text(
+                "import json, sys\n"
+                "sys.stdout.write(json.dumps({'event': 'ready', 'device': 'cuda:0', 'gpu_name': 'FakeGPU', 'vram_total_mb': 8192, 'vram_free_mb': 6000}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    if json.loads(line).get('cmd') == 'quit':\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            rec = asr_engine.ExternalGPUASRRecognizer(
+                "qwen3_asr_1_7b_gpu",
+                Path(sys.executable),
+                worker_py,
+                model_dir,
+            )
+            closed_n = asr_engine.close_all_active_gpu_recognizers()
+            self.assertGreaterEqual(closed_n, 1)
+            self.assertTrue(rec._closed)
+            self.assertEqual(asr_engine.close_all_active_gpu_recognizers(), 0)
+
+    def test_save_settings_preserves_unknown_keys_and_handles_readonly(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "settings.json"
+            cfg.write_text(
+                json.dumps({"future_feature_flag": "keep_me", "nested": {"k": 42}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.chmod(cfg, stat.S_IREAD)
+            try:
+                app_config.save_settings({"last_chat_name": "测试好友"}, path=cfg)
+                saved = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(saved["last_chat_name"], "测试好友")
+                self.assertEqual(saved["future_feature_flag"], "keep_me")
+                self.assertEqual(saved["nested"], {"k": 42})
+            finally:
+                if cfg.exists():
+                    os.chmod(cfg, stat.S_IWRITE | stat.S_IREAD)
+
+    def test_find_weixin_pids_compat_handles_timeout_expired(self):
+        import subprocess
+
+        core = load_core()
+        with patch.object(
+            core.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd="tasklist", timeout=15),
+        ):
+            self.assertEqual(core._find_weixin_pids_compat(object()), [])
+
+    def test_clear_ai_parts_dir_removes_readonly_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            parts_dir = Path(td) / "ai_parts"
+            parts_dir.mkdir(parents=True, exist_ok=True)
+            f1 = parts_dir / "01_2026-01.txt"
+            f2 = parts_dir / "00_索引_发给AI先看这个.md"
+            f1.write_text("part", encoding="utf-8")
+            f2.write_text("idx", encoding="utf-8")
+            os.chmod(f1, stat.S_IREAD)
+            os.chmod(f2, stat.S_IREAD)
+            llm_formatter._clear_ai_parts_dir(parts_dir)
+            self.assertFalse(f1.exists())
+            self.assertFalse(f2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
