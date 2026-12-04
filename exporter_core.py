@@ -4163,6 +4163,260 @@ def export_all_chats(
     return result
 
 
+def _export_selected_chats_impl(
+    targets: list[dict | str],
+    out_root="exports",
+    progress=None,
+    export_images=True,
+    export_files=True,
+    export_voices=True,
+    export_videos=True,
+    transcribe_voices=True,
+    db_dir=None,
+    workdir=None,
+    incremental=True,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = True,
+    split_chars: int = 50000,
+    cancel_event=None,
+    progress_pct=None,
+    overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
+) -> dict:
+    def log(message):
+        if progress:
+            progress(message)
+
+    if transcribe_voices:
+        export_voices = True
+
+    normalized_targets: list[tuple[str | None, dict | None, str, bool]] = []
+    for raw in targets or []:
+        if isinstance(raw, dict):
+            uname = str(raw.get("username") or "").strip()
+            name = str(raw.get("name") or "").strip()
+            is_grp = bool(raw.get("is_group")) or uname.endswith("@chatroom")
+        else:
+            uname = ""
+            name = str(raw or "").strip()
+            is_grp = False
+        if not uname and not name:
+            continue
+        normalized_targets.append((None if uname else name, {"username": uname, "name": name or uname, "is_group": is_grp} if uname else None, name or uname, is_grp))
+
+    if not normalized_targets:
+        raise ValueError("请至少指定一个要导出的好友或群聊。")
+
+    _check_cancelled(cancel_event)
+
+    if db_dir:
+        db_dir = resolve_db_dir(db_dir)
+        log(f"正在连接微信本地数据库…（指定目录：{db_dir}）")
+    else:
+        log("正在连接微信本地数据库…")
+
+    db = WeChatDB(db_dir=db_dir, workdir=str(workdir) if workdir else None)
+    try:
+        nick_lookup = db._nickname_index() or {}
+    except Exception:
+        nick_lookup = {}
+
+    out_root = Path(out_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+    index_cache: dict = {}
+    batch_voice_session = _VoiceDBSession(db) if export_voices else None
+    if batch_voice_session is not None:
+        index_cache["voice_session"] = batch_voice_session
+
+    results = []
+    exported = skipped_up_to_date = skipped_empty = failed = total_added_messages = 0
+
+    try:
+        total_n = len(normalized_targets)
+        for position, (kw, contact, disp_name, is_grp) in enumerate(normalized_targets, 1):
+            _check_cancelled(cancel_event)
+            _emit_pct(progress_pct, position - 1, total_n)
+
+            if contact is not None:
+                uname = contact["username"]
+                resolved_name = str(contact.get("name") or "").strip()
+                if (not resolved_name or resolved_name == uname) and nick_lookup.get(uname):
+                    resolved_name = nick_lookup[uname]
+                contact = {
+                    "username": uname,
+                    "name": resolved_name or uname,
+                    "is_group": is_grp,
+                }
+                disp_name = contact["name"]
+
+            kind = "群聊" if is_grp else "私聊"
+            log(f"[{position}/{total_n}] {kind}：{disp_name}")
+            entry = {
+                "name": disp_name,
+                "username": contact["username"] if contact else "",
+                "is_group": is_grp,
+                "status": "failed",
+                "added_message_count": 0,
+                "message_count": 0,
+                "output_dir": None,
+                "media_stats": None,
+                "error": None,
+            }
+            try:
+                res = _export_chat_impl(
+                    keyword=kw,
+                    out_root=out_root,
+                    progress=progress,
+                    export_images=export_images,
+                    export_files=export_files,
+                    export_voices=export_voices,
+                    export_videos=export_videos,
+                    transcribe_voices=transcribe_voices,
+                    db=db,
+                    contact=contact,
+                    folder_name=None,
+                    index_cache=index_cache,
+                    incremental=incremental,
+                    asr_model=asr_model,
+                    asr_hotwords=asr_hotwords,
+                    retranscribe=retranscribe,
+                    llm_compact=llm_compact,
+                    split_chars=split_chars,
+                    cancel_event=cancel_event,
+                    overwrite_existing=overwrite_existing,
+                    gpu_engine_dir=gpu_engine_dir,
+                )
+            except ExportCancelledError:
+                raise
+            except EmptyConversationError as exc:
+                entry["status"] = "skipped_empty"
+                entry["error"] = str(exc)
+                skipped_empty += 1
+                log(f"该会话暂无本地消息，已跳过：{disp_name}")
+            except Exception as exc:
+                entry["status"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+                failed += 1
+                log(f"该会话导出失败，继续下一个：{entry['error']}")
+            else:
+                if res.get("no_new_messages"):
+                    entry["status"] = "skipped_up_to_date"
+                    entry["output_dir"] = res.get("output_dir")
+                    skipped_up_to_date += 1
+                elif res.get("no_matching_messages"):
+                    entry["status"] = "skipped_empty"
+                    entry["output_dir"] = res.get("output_dir")
+                    skipped_empty += 1
+                else:
+                    added_n = int(res.get("added_message_count", res.get("message_count", 0)) or 0)
+                    entry.update({
+                        "status": "exported",
+                        "name": res.get("chat_name") or disp_name,
+                        "added_message_count": added_n,
+                        "message_count": int(res.get("message_count") or 0),
+                        "output_dir": res.get("output_dir"),
+                        "media_stats": res.get("media_stats"),
+                    })
+                    exported += 1
+                    total_added_messages += added_n
+            results.append(entry)
+    finally:
+        for k, val in list(index_cache.items()):
+            if isinstance(k, tuple) and len(k) >= 1 and k[0] == "asr_bundle" and isinstance(val, tuple) and val:
+                rec = val[0]
+                if hasattr(rec, "close"):
+                    try:
+                        rec.close()
+                    except Exception:
+                        pass
+        if batch_voice_session is not None:
+            batch_voice_session.close()
+
+    _emit_pct(progress_pct, len(normalized_targets), len(normalized_targets))
+    return {
+        "selected_total": len(normalized_targets),
+        "exported": exported,
+        "skipped_up_to_date": skipped_up_to_date,
+        "skipped_empty": skipped_empty,
+        "failed": failed,
+        "total_added_messages": total_added_messages,
+        "output_dir": str(out_root.resolve()),
+        "chats": results,
+    }
+
+
+def export_selected_chats(
+    targets: list[dict | str],
+    out_root="exports",
+    progress=None,
+    export_images=True,
+    export_files=True,
+    export_voices=True,
+    export_videos=True,
+    transcribe_voices=True,
+    db_dir=None,
+    incremental=True,
+    asr_model: str | None = None,
+    asr_hotwords: str = "",
+    retranscribe: bool = False,
+    llm_compact: bool = True,
+    split_chars: int = 50000,
+    cancel_event=None,
+    progress_pct=None,
+    overwrite_existing: bool = True,
+    gpu_engine_dir: str | None = None,
+) -> dict:
+    """Export incremental updates for multiple user-selected chats sharing DB & GPU engine."""
+    stale_report = clear_current_sensitive_cache()
+    if progress and stale_report.get("removed"):
+        progress(
+            f"已自动清理 {len(stale_report['removed'])} 个上次异常退出留下的敏感临时目录。"
+        )
+
+    workdir = _create_sensitive_workdir()
+    if progress:
+        progress("敏感数据库密钥和解密缓存将使用一次性临时目录，导出结束后自动清理。")
+
+    result = None
+    try:
+        with _upstream_sensitive_sandbox(workdir):
+            result = _export_selected_chats_impl(
+                targets,
+                out_root=out_root,
+                progress=progress,
+                export_images=export_images,
+                export_files=export_files,
+                export_voices=export_voices,
+                export_videos=export_videos,
+                transcribe_voices=transcribe_voices,
+                db_dir=db_dir,
+                workdir=str(workdir),
+                incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=progress_pct,
+                overwrite_existing=overwrite_existing,
+                gpu_engine_dir=gpu_engine_dir,
+            )
+    except BaseException:
+        _cleanup_sensitive_workdir(workdir, progress=progress)
+        raise
+
+    cleanup_ok, cleanup_error = _cleanup_sensitive_workdir(
+        workdir,
+        progress=progress,
+    )
+    result["sensitive_cache_cleanup"] = cleanup_ok
+    result["sensitive_cache_cleanup_error"] = cleanup_error
+    return result
+
+
 def export_chat(
     keyword: str | None,
     out_root="exports",

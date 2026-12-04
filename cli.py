@@ -11,6 +11,7 @@ from exporter_core import (
     list_available_chats,
     merge_chat_exports_dir,
 )
+from scheduler import run_scheduled_export
 
 
 if __name__ == "__main__":
@@ -144,6 +145,11 @@ if __name__ == "__main__":
         default=True,
         help="保留历史快照：全量导出另建 full_* 目录，增量导出另建 delta_* 目录（默认直接覆盖/更新原导出）",
     )
+    p.add_argument(
+        "--run-scheduled",
+        action="store_true",
+        help="按已保存的定时任务配置执行一次每日增量导出后退出",
+    )
     a = p.parse_args()
 
     if a.limit is not None and a.limit <= 0:
@@ -244,6 +250,12 @@ if __name__ == "__main__":
             )
             raise SystemExit(1)
         raise SystemExit(1 if result["failed"] else 0)
+
+    if a.run_scheduled:
+        res = run_scheduled_export(progress=print)
+        print(res.get("summary") or res.get("status"))
+        ok_statuses = {"ok", "skipped_wechat_not_running", "empty", "locked"}
+        raise SystemExit(0 if res.get("status") in ok_statuses else 1)
 
     if not a.name:
         p.error(

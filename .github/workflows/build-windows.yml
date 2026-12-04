@@ -11,6 +11,7 @@ on:
       - "app.py"
       - "app_config.py"
       - "app_range_ui.py"
+      - "app_schedule_ui.py"
       - "asr_engine.py"
       - "cli.py"
       - "export_range.py"
@@ -18,6 +19,7 @@ on:
       - "gpu_asr_worker.py"
       - "llm_formatter.py"
       - "preview.py"
+      - "scheduler.py"
       - "wechat_data_dirs.py"
       - "tests/**"
       - "requirements.txt"
@@ -33,6 +35,7 @@ on:
       - "app.py"
       - "app_config.py"
       - "app_range_ui.py"
+      - "app_schedule_ui.py"
       - "asr_engine.py"
       - "cli.py"
       - "export_range.py"
@@ -40,6 +43,7 @@ on:
       - "gpu_asr_worker.py"
       - "llm_formatter.py"
       - "preview.py"
+      - "scheduler.py"
       - "wechat_data_dirs.py"
       - "tests/**"
       - "requirements.txt"
@@ -154,7 +158,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile app.py app_config.py app_range_ui.py asr_engine.py cli.py export_range.py exporter_core.py gpu_asr_worker.py llm_formatter.py preview.py wechat_data_dirs.py
+          python -m py_compile app.py app_config.py app_range_ui.py app_schedule_ui.py asr_engine.py cli.py export_range.py exporter_core.py gpu_asr_worker.py llm_formatter.py preview.py scheduler.py wechat_data_dirs.py
 
       - name: Unit tests
         shell: pwsh

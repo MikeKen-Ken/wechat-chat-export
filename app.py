@@ -36,6 +36,8 @@ from exporter_core import (
 )
 from preview import open_chat_preview
 from app_range_ui import ExportScopePanel
+from app_schedule_ui import ScheduleDialog
+from scheduler import load_schedule, run_scheduled_export
 from wechat_data_dirs import choose_wechat_data_dir
 
 APP_TITLE = "微信聊天导出给大模型"
@@ -711,7 +713,18 @@ class App(tk.Tk):
             command=self.copy_ai_path,
             state="disabled",
         )
-        self.copy_ai_btn.pack(side="left")
+        self.copy_ai_btn.pack(side="left", padx=(0, 6))
+
+        self.schedule_btn = ttk.Button(
+            left_btns,
+            text="定时自动导出…",
+            command=self.open_schedule_dialog,
+        )
+        self.schedule_btn.pack(side="left")
+        _ToolTip(
+            self.schedule_btn,
+            "设置每天固定时间自动增量导出指定好友和群聊（通过 Windows 计划任务后台运行，关掉窗口也能跑）。",
+        )
 
         self.cancel_btn = ttk.Button(
             bottom,
@@ -783,6 +796,7 @@ class App(tk.Tk):
         self._history_refresh_job = None
 
         self._sync_asr_controls()
+        self._refresh_schedule_button()
         self._refresh_history_and_combo()
         self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1091,6 +1105,31 @@ class App(tk.Tk):
             self.q.put(("chats_loaded", chats))
         except Exception as exc:
             self.q.put(("chats_error", f"{type(exc).__name__}: {exc}"))
+
+    def _refresh_schedule_button(self):
+        try:
+            cfg = load_schedule()
+            if cfg.get("enabled") and cfg.get("chats"):
+                self.schedule_btn.configure(text=f"定时导出（开 {cfg.get('time', '22:00')}）")
+            elif cfg.get("enabled"):
+                self.schedule_btn.configure(text="定时导出（未选会话）")
+            else:
+                self.schedule_btn.configure(text="定时自动导出…")
+        except Exception:
+            pass
+
+    def open_schedule_dialog(self):
+        self._save_current_settings()
+        dlg = ScheduleDialog(
+            self,
+            db_dir_getter=lambda: self.db_dir_var.get(),
+            current_contact_getter=lambda: self.selected_contact,
+            current_name_getter=lambda: self.name_var.get(),
+            log_fn=self.log,
+            on_saved=self._refresh_schedule_button,
+        )
+        self.wait_window(dlg)
+        self._refresh_schedule_button()
 
     def cancel_export(self):
         if self.cancel_event is not None and not self.cancel_event.is_set():
@@ -1866,4 +1905,8 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if "--run-scheduled" in sys.argv[1:]:
+        res = run_scheduled_export()
+        ok_statuses = {"ok", "skipped_wechat_not_running", "empty", "locked"}
+        raise SystemExit(0 if res.get("status") in ok_statuses else 1)
     App().mainloop()
