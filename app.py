@@ -1637,6 +1637,18 @@ class App(tk.Tk):
 
                     self.preview_btn.configure(state="normal")
                     stats = payload.get("media_stats") or {}
+                    asr_all_failed = (
+                        stats.get("voice_transcripts_failed", 0) > 0
+                        and stats.get("voice_transcripts", 0) == 0
+                    )
+                    asr_warn_note = (
+                        f"\n\n⚠ 本次语音转文字全部失败（0/{stats.get('voices_requested', 0)}），"
+                        "请查看日志框中的错误提示。"
+                        if asr_all_failed
+                        else ""
+                    )
+                    if asr_all_failed:
+                        show_result = messagebox.showwarning
                     media_line = (
                         f"\n图片：{stats.get('images_exported', 0)}/"
                         f"{stats.get('images_requested', 0)}"
@@ -1677,6 +1689,7 @@ class App(tk.Tk):
                         f"{scope_line}"
                         f"{media_line}\n\n"
                         f"已生成 TXT、Markdown 和 JSON{extra_note}。"
+                        f"{asr_warn_note}"
                         f"{cleanup_note}",
                     )
                 elif kind == "all_done":
