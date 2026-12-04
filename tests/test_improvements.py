@@ -980,6 +980,52 @@ class ExternalGPUASRTests(unittest.TestCase):
             self.assertFalse(f1.exists())
             self.assertFalse(f2.exists())
 
+    def test_external_gpu_asr_handles_chinese_paths_without_pythonutf8_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            chat_dir = root / "布老师" / "media" / "voices"
+            chat_dir.mkdir(parents=True, exist_ok=True)
+            wav_p = chat_dir / "1792665270000_468.wav"
+            wav_p.write_bytes(b"RIFF")
+
+            worker_py = root / "zh_worker.py"
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            # Do NOT call reconfigure inside the mock worker: rely strictly on -X utf8 / PYTHONUTF8
+            # and pure-ASCII NDJSON so Explorer clean-env behavior is truly tested.
+            worker_py.write_text(
+                "import json, pathlib, sys\n"
+                "sys.stdout.write(json.dumps({'event': 'ready', 'device': 'cuda:0', 'gpu_name': 'FakeGPU', 'vram_total_mb': 8192, 'vram_free_mb': 6000}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    if req.get('cmd') == 'quit':\n"
+                "        break\n"
+                "    out = []\n"
+                "    for w in req.get('wavs', []):\n"
+                "        p = pathlib.Path(w)\n"
+                "        txt = f'布老师：今天下午三点开会 ({p.parent.parent.parent.name})'\n"
+                "        out.append({'text': txt, 'error': None})\n"
+                "    sys.stdout.write(json.dumps({'id': req.get('id'), 'results': out}, ensure_ascii=True) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+            with patch.dict(os.environ, clean_env, clear=True):
+                rec = asr_engine.ExternalGPUASRRecognizer(
+                    "qwen3_asr_1_7b_gpu",
+                    Path(sys.executable),
+                    worker_py,
+                    model_dir,
+                )
+                try:
+                    res = rec.transcribe_batch([wav_p])
+                finally:
+                    rec.close()
+
+            self.assertEqual(res, [("布老师：今天下午三点开会 (布老师)", None)])
+
 
 if __name__ == "__main__":
     unittest.main()

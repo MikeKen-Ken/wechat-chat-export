@@ -18,13 +18,20 @@ os.environ.setdefault("TQDM_DISABLE", "1")
 os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 warnings.filterwarnings("ignore")
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # Keep raw stdout exclusively for NDJSON responses; route noisy library prints to stderr.
 _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr
 
 
 def _emit(obj: dict):
-    _PROTO_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _PROTO_OUT.write(json.dumps(obj, ensure_ascii=True) + "\n")
     _PROTO_OUT.flush()
 
 

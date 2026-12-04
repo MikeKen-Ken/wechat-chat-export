@@ -657,6 +657,8 @@ class ExternalGPUASRRecognizer:
 
         cmd = [
             str(python_exe),
+            "-X",
+            "utf8",
             "-u",
             str(worker_script),
             "--model-dir",
@@ -664,6 +666,9 @@ class ExternalGPUASRRecognizer:
             "--device",
             device,
         ]
+        child_env = dict(os.environ)
+        child_env["PYTHONUTF8"] = "1"
+        child_env["PYTHONIOENCODING"] = "utf-8"
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -673,6 +678,7 @@ class ExternalGPUASRRecognizer:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_env,
             **_subprocess_no_window_kwargs(),
         )
         # Continuously drain stderr & stdout in daemon threads to avoid deadlocks and support timeouts/cancel.
@@ -801,7 +807,7 @@ class ExternalGPUASRRecognizer:
                 "context": self.hotwords,
             }
             try:
-                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=True) + "\n")
                 self._proc.stdin.flush()
                 line, status = self._readline_with_timeout(timeout, cancel_event=cancel_event)
                 if status == "cancelled":
