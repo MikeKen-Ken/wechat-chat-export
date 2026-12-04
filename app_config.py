@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 
 APP_DATA_DIR_NAME = "WeChat-Chat-Export-for-LLM"
@@ -153,6 +154,16 @@ def save_settings(settings: dict, path: Path | None = None) -> Path:
     cfg_path = Path(path) if path is not None else settings_file_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {}
+    if cfg_path.is_file():
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(existing, dict):
+                for extra_k, extra_v in existing.items():
+                    if extra_k not in DEFAULT_SETTINGS:
+                        payload[extra_k] = extra_v
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+
     for key, default_val in DEFAULT_SETTINGS.items():
         val = settings.get(key, default_val)
         if key == "recent_chats":
@@ -174,5 +185,10 @@ def save_settings(settings: dict, path: Path | None = None) -> Path:
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if cfg_path.exists():
+        try:
+            os.chmod(cfg_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
     os.replace(tmp, cfg_path)
     return cfg_path

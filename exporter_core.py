@@ -46,7 +46,7 @@ from llm_formatter import (
     write_llm_compact_txt,
 )
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.1"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 RUST_SILK_URL = (
@@ -237,9 +237,10 @@ def _find_weixin_pids_compat(_db):
             text=True,
             encoding="gbk",
             errors="replace",
+            timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return []
 
     pids = []
@@ -3065,68 +3066,70 @@ def _export_chat_impl(
         asr_unsaved_count = 0
         asr_failures = Counter()
         own_asr_recognizer = False
-        if transcribe_voices and voice_rows_exist:
-            ok, reason = local_asr_status(selected_asr_model, gpu_engine_dir=gpu_engine_dir)
-            if not ok:
-                raise RuntimeError(
-                    reason
-                    + "。请先安装本地语音识别模型后重新导出。"
-                )
-            model_spec = asr_engine.ASR_MODELS[selected_asr_model]
-            model_short = model_spec["short_name"]
-            asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords, str(gpu_engine_dir or ""))
-            if asr_bundle_key in cache:
-                asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
-                log(f"复用已加载的 {model_short} 本地语音识别模型。")
-            else:
-                if model_spec.get("backend") == "gpu_worker":
-                    log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
-                    asr_recognizer = _create_local_asr_recognizer(
-                        selected_asr_model,
-                        hotwords=norm_hotwords,
-                        gpu_engine_dir=gpu_engine_dir,
-                    )
-                    gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
-                    vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
-                    log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
-                else:
-                    threads = asr_engine.default_asr_threads()
-                    log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
-                    asr_recognizer = _create_local_asr_recognizer(
-                        selected_asr_model,
-                        hotwords=norm_hotwords,
-                        num_threads=threads,
-                    )
-                    log("本地语音识别已就绪。")
-                asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
-                if index_cache is not None:
-                    cache[asr_bundle_key] = (
-                        asr_recognizer,
-                        asr_cache_path,
-                        asr_cache,
-                    )
-                else:
-                    own_asr_recognizer = True
+        own_voice_session = None
 
         image_dir = chat_dir / "media" / "images"
         file_dir = chat_dir / "media" / "files"
         voice_dir = chat_dir / "media" / "voices"
         video_dir = chat_dir / "media" / "videos"
 
-        own_voice_session = None
-        if voice_rows_exist:
-            if "voice_session" in cache and cache["voice_session"] is not None:
-                voice_session = cache["voice_session"]
-            else:
-                own_voice_session = _VoiceDBSession(db)
-                voice_session = own_voice_session
-        else:
-            voice_session = None
-
         voice_entries: list[tuple[dict, dict]] = []
         pending_decodes: list[tuple[dict, dict]] = []
 
         try:
+            if transcribe_voices and voice_rows_exist:
+                ok, reason = local_asr_status(selected_asr_model, gpu_engine_dir=gpu_engine_dir)
+                if not ok:
+                    raise RuntimeError(
+                        reason
+                        + "。请先安装本地语音识别模型后重新导出。"
+                    )
+                model_spec = asr_engine.ASR_MODELS[selected_asr_model]
+                model_short = model_spec["short_name"]
+                asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords, str(gpu_engine_dir or ""))
+                if asr_bundle_key in cache:
+                    asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
+                    log(f"复用已加载的 {model_short} 本地语音识别模型。")
+                else:
+                    if model_spec.get("backend") == "gpu_worker":
+                        log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
+                        asr_recognizer = _create_local_asr_recognizer(
+                            selected_asr_model,
+                            hotwords=norm_hotwords,
+                            gpu_engine_dir=gpu_engine_dir,
+                        )
+                        own_asr_recognizer = True
+                        gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
+                        vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
+                        log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
+                    else:
+                        threads = asr_engine.default_asr_threads()
+                        log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
+                        asr_recognizer = _create_local_asr_recognizer(
+                            selected_asr_model,
+                            hotwords=norm_hotwords,
+                            num_threads=threads,
+                        )
+                        own_asr_recognizer = True
+                        log("本地语音识别已就绪。")
+                    asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
+                    if index_cache is not None:
+                        cache[asr_bundle_key] = (
+                            asr_recognizer,
+                            asr_cache_path,
+                            asr_cache,
+                        )
+                        own_asr_recognizer = False
+
+            if voice_rows_exist:
+                if "voice_session" in cache and cache["voice_session"] is not None:
+                    voice_session = cache["voice_session"]
+                else:
+                    own_voice_session = _VoiceDBSession(db)
+                    voice_session = own_voice_session
+            else:
+                voice_session = None
+
             total_rows_n = len(rows)
             for idx, (row, msg) in enumerate(zip(rows, parsed), 1):
                 if idx % 25 == 0:
@@ -3346,7 +3349,11 @@ def _export_chat_impl(
                 for batch in batches:
                     _check_cancelled(cancel_event)
                     wav_paths = [Path(item[2]["path"]) for item in batch]
-                    batch_res = asr_recognizer.transcribe_batch(wav_paths)
+                    if getattr(asr_recognizer, "supports_cancel", False):
+                        batch_res = asr_recognizer.transcribe_batch(wav_paths, cancel_event=cancel_event)
+                    else:
+                        batch_res = asr_recognizer.transcribe_batch(wav_paths)
+                    _check_cancelled(cancel_event)
                     for (_idx, msg, media, voice_sha), (asr_text, asr_reason) in zip(batch, batch_res):
                         _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
                         processed_uncached += 1
@@ -3447,6 +3454,8 @@ def _export_chat_impl(
         tmp_path = target_path.with_name(f".{target_path.name}.tmp")
         try:
             writer_fn(tmp_path)
+            if target_path.exists():
+                _ensure_writable(target_path)
             os.replace(tmp_path, target_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
