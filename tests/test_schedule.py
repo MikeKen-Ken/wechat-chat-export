@@ -1,0 +1,290 @@
+# -*- coding: utf-8 -*-
+import importlib.util
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import app_config
+import scheduler
+
+
+def _load_core_for_schedule():
+    wechatauto = ModuleType("wechatauto")
+    wechatauto.WeChatDB = Mock(side_effect=AssertionError("Real WeChatDB must be mocked"))
+    wechatauto.MediaDownloader = Mock(side_effect=AssertionError("MediaDownloader must be mocked"))
+    zstandard = ModuleType("zstandard")
+    zstandard.ZstdDecompressor = Mock(side_effect=AssertionError("No compressed fixtures"))
+    pillow = ModuleType("PIL")
+    pillow.Image = Mock()
+    pillow.ImageStat = Mock()
+
+    with patch.dict(sys.modules, {
+        "wechatauto": wechatauto,
+        "zstandard": zstandard,
+        "PIL": pillow,
+    }):
+        spec = importlib.util.spec_from_file_location(
+            "_sched_test_exporter_core",
+            ROOT / "exporter_core.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+class SchedulerUnitTests(unittest.TestCase):
+    def test_validate_time_hhmm_normalizes_and_rejects_invalid(self):
+        self.assertEqual(scheduler.validate_time_hhmm("9:5"), "09:05")
+        self.assertEqual(scheduler.validate_time_hhmm("22：30"), "22:30")
+        self.assertEqual(scheduler.validate_time_hhmm("00:00"), "00:00")
+        self.assertEqual(scheduler.validate_time_hhmm("23:59"), "23:59")
+        for bad in ("", "24:00", "12:60", "ab:cd", "1230"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    scheduler.validate_time_hhmm(bad)
+
+    def test_load_and_save_schedule_roundtrip_dedup_readonly_and_extra_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "schedule.json"
+            cfg.write_text(json.dumps({"future_flag": "keep_v2"}), encoding="utf-8")
+            os.chmod(cfg, stat.S_IREAD)
+            try:
+                scheduler.save_schedule({
+                    "enabled": True,
+                    "time": "8:5",
+                    "catch_up": False,
+                    "chats": [
+                        {"name": "布老师", "username": "wxid_bu", "is_group": False},
+                        {"name": "布老师(改备注)", "username": "wxid_bu", "is_group": False},
+                        {"name": "需求群", "username": "12345@chatroom", "is_group": False},
+                        {"name": "", "username": ""},
+                    ],
+                    "last_run_at": "2026-12-04 22:00:00",
+                    "last_status": "ok",
+                    "last_summary": "完成",
+                }, path=cfg)
+
+                loaded = scheduler.load_schedule(path=cfg)
+                self.assertTrue(loaded["enabled"])
+                self.assertEqual(loaded["time"], "08:05")
+                self.assertFalse(loaded["catch_up"])
+                self.assertEqual(loaded["future_flag"], "keep_v2")
+                self.assertEqual(len(loaded["chats"]), 2)
+                self.assertEqual(loaded["chats"][0]["name"], "布老师")
+                self.assertTrue(loaded["chats"][1]["is_group"])
+            finally:
+                if cfg.exists():
+                    os.chmod(cfg, stat.S_IWRITE | stat.S_IREAD)
+
+    def test_build_task_xml_is_valid_and_escapes_special_chars(self):
+        xml_str = scheduler.build_task_xml(
+            "21:45",
+            r"C:\Apps & Tools\WeChat<Export>.exe",
+            "--run-scheduled",
+            catch_up=True,
+            working_dir=r"C:\Apps & Tools",
+        )
+        root = ET.fromstring(xml_str.encode("utf-16"))
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        start_b = root.find(".//t:CalendarTrigger/t:StartBoundary", ns)
+        self.assertIsNotNone(start_b)
+        self.assertTrue(start_b.text.endswith("T21:45:00"))
+        self.assertEqual(root.find(".//t:RunLevel", ns).text, "LeastPrivilege")
+        self.assertEqual(root.find(".//t:MultipleInstancesPolicy", ns).text, "IgnoreNew")
+        self.assertEqual(root.find(".//t:StartWhenAvailable", ns).text, "true")
+        self.assertEqual(root.find(".//t:Exec/t:Command", ns).text, r"C:\Apps & Tools\WeChat<Export>.exe")
+        self.assertEqual(root.find(".//t:Exec/t:Arguments", ns).text, "--run-scheduled")
+
+    def test_register_and_unregister_windows_task_calls_schtasks(self):
+        ok_proc = Mock(returncode=0, stdout="SUCCESS", stderr="")
+        with patch.object(scheduler.subprocess, "run", return_value=ok_proc) as run_mock:
+            ok, msg = scheduler.register_windows_task("22:15", catch_up=False, task_name="TestTask")
+        self.assertTrue(ok)
+        self.assertIn("SUCCESS", msg)
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(cmd[:4], ["schtasks", "/Create", "/TN", "TestTask"])
+
+        missing_proc = Mock(returncode=1, stdout="", stderr="ERROR: The system cannot find the file specified.")
+        with patch.object(scheduler.subprocess, "run", return_value=missing_proc):
+            ok2, msg2 = scheduler.unregister_windows_task(task_name="TestTask")
+        self.assertTrue(ok2)
+        self.assertIn("已处于关闭状态", msg2)
+
+    def test_export_selected_chats_shares_gpu_isolates_errors_and_closes(self):
+        core = _load_core_for_schedule()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            conn = sqlite3.connect(msg_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_bu')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (3, 'grp_1@chatroom')")
+            import hashlib
+            for idx, uname in enumerate(("wxid_bu", "grp_1@chatroom"), 1):
+                md5hex = hashlib.md5(uname.encode("utf-8")).hexdigest()
+                conn.execute(
+                    f'CREATE TABLE "Msg_{md5hex}" ('
+                    "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                    "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                    "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+                )
+                conn.execute(
+                    f'INSERT INTO "Msg_{md5hex}" VALUES (1, 34, ?, ?, ?, "", NULL, NULL, NULL, 100)',
+                    (100 + idx, idx + 1, 1700000000 + idx),
+                )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_bu": "布老师", "grp_1@chatroom": "项目群"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            created_gpus = []
+
+            class FakeGPU:
+                gpu_name = "RTX 5060 Ti"
+                vram_free_mb = 5000
+                closed = False
+                supports_cancel = True
+
+                def __init__(self):
+                    created_gpus.append(self)
+
+                def transcribe_batch(self, wavs, cancel_event=None):
+                    return [(f"语音-{w.stem}", None) for w in wavs]
+
+                def close(self):
+                    self.closed = True
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 100)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": f"sha_{_uname}_{row['local_id']}",
+                    "previewable": False,
+                }, None, ""
+
+            with (
+                patch.object(core, "_create_sensitive_workdir", return_value=root / "work"),
+                patch.object(core, "_cleanup_sensitive_workdir", return_value=(True, None)),
+                patch.object(core, "_upstream_sensitive_sandbox") as sb_ctx,
+                patch.object(core, "WeChatDB", return_value=FakeDB()),
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=lambda *a, **kw: FakeGPU()),
+                patch.object(core, "_load_asr_cache", return_value=(root / "cache.json", {})),
+            ):
+                sb_ctx.return_value.__enter__ = lambda s: None
+                sb_ctx.return_value.__exit__ = lambda s, *a: False
+                res = core.export_selected_chats(
+                    targets=[
+                        {"name": "布老师", "username": "wxid_bu", "is_group": False},
+                        {"name": "不存在好友", "username": "wxid_missing", "is_group": False},
+                        {"name": "项目群", "username": "grp_1@chatroom", "is_group": True},
+                    ],
+                    out_root=root / "exports",
+                    export_voices=True,
+                    transcribe_voices=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+
+            self.assertEqual(res["selected_total"], 3)
+            self.assertEqual(res["exported"], 2)
+            self.assertEqual(res["skipped_empty"], 1)
+            self.assertEqual(res["failed"], 0)
+            self.assertEqual(res["total_added_messages"], 2)
+            # Only ONE GPU recognizer was initialized across both chats and closed in finally
+            self.assertEqual(len(created_gpus), 1)
+            self.assertTrue(created_gpus[0].closed)
+            # Outputs land in normal chat folders (matching manual export paths)
+            self.assertTrue((root / "exports" / "布老师" / "chat_full_parsed.json").is_file())
+            self.assertTrue((root / "exports" / "项目群" / "chat_full_parsed.json").is_file())
+
+    def test_run_scheduled_export_skips_when_wechat_closed_and_when_locked_and_runs_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_p = root / "schedule.json"
+            set_p = root / "settings.json"
+            log_p = root / "logs" / "schedule.log"
+            lock_p = root / "schedule.lock"
+
+            scheduler.save_schedule({
+                "enabled": True,
+                "time": "22:00",
+                "chats": [{"name": "布老师", "username": "wxid_bu", "is_group": False}],
+            }, path=cfg_p)
+            app_config.save_settings({"out_dir": str(root / "exports"), "asr_model": "qwen3_asr_1_7b_gpu"}, path=set_p)
+
+            # 1. WeChat not running -> skip gracefully
+            with patch.object(scheduler, "is_wechat_running", return_value=False):
+                res1 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+            self.assertEqual(res1["status"], "skipped_wechat_not_running")
+            self.assertEqual(scheduler.load_schedule(cfg_p)["last_status"], "skipped_wechat_not_running")
+            self.assertIn("微信未运行", log_p.read_text(encoding="utf-8"))
+
+            # 2. Active lockfile held by live PID -> returns locked
+            other_live_pid = os.getpid() + 1  # fake live check via _is_pid_alive
+            lock_p.write_text(str(other_live_pid), encoding="utf-8")
+            with patch.object(scheduler, "_is_pid_alive", return_value=True):
+                res2 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+            self.assertEqual(res2["status"], "locked")
+            lock_p.unlink(missing_ok=True)
+
+            # 3. Happy path -> invokes export_selected_chats incrementally and records summary
+            mock_ret = {
+                "selected_total": 1,
+                "exported": 1,
+                "skipped_up_to_date": 0,
+                "skipped_empty": 0,
+                "failed": 0,
+                "total_added_messages": 7,
+                "chats": [],
+            }
+            with (
+                patch.object(scheduler, "is_wechat_running", return_value=True),
+                patch.object(scheduler.exporter_core, "export_selected_chats", return_value=mock_ret) as exp_mock,
+            ):
+                res3 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+            self.assertEqual(res3["status"], "ok")
+            self.assertIn("+7", res3["summary"])
+            self.assertTrue(exp_mock.call_args.kwargs["incremental"])
+            self.assertTrue(exp_mock.call_args.kwargs["overwrite_existing"])
+            self.assertEqual(scheduler.load_schedule(cfg_p)["last_status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()
