@@ -173,6 +173,7 @@ class ScheduleDialog(tk.Toplevel):
         current_name_getter=None,
         log_fn=None,
         on_saved=None,
+        on_run_state_change=None,
     ):
         super().__init__(parent)
         self.title("每日定时增量导出设置")
@@ -186,6 +187,7 @@ class ScheduleDialog(tk.Toplevel):
         self._current_name_getter = current_name_getter
         self._log_fn = log_fn
         self._on_saved = on_saved
+        self._on_run_state_change = on_run_state_change
         self._cfg = load_schedule()
         self._targets: list[dict] = list(self._cfg.get("chats") or [])
         self._busy = False
@@ -413,6 +415,8 @@ class ScheduleDialog(tk.Toplevel):
                 messagebox.showerror("注册 Windows 定时任务失败", msg, parent=self)
                 self._refresh_status_banner()
                 return
+            if self._log_fn:
+                self._log_fn(f"[定时导出] 已开启：每天 {cfg['time']} 自动增量导出 {len(cfg['chats'])} 个会话。")
             messagebox.showinfo(
                 "定时已开启",
                 f"已设置每天 {cfg['time']} 自动增量导出 {len(cfg['chats'])} 个会话。\n\n{msg}",
@@ -423,6 +427,8 @@ class ScheduleDialog(tk.Toplevel):
             if not ok:
                 messagebox.showwarning("关闭 Windows 定时任务提示", msg, parent=self)
             else:
+                if self._log_fn:
+                    self._log_fn("[定时导出] 已关闭每日自动增量导出。")
                 messagebox.showinfo("定时已关闭", f"已保存配置并关闭每日定时任务。\n\n{msg}", parent=self)
         self._refresh_status_banner()
         if self._on_saved:
@@ -440,6 +446,11 @@ class ScheduleDialog(tk.Toplevel):
         self._busy = True
         self.run_now_btn.configure(state="disabled")
         self.save_btn.configure(state="disabled")
+        if self._on_run_state_change:
+            try:
+                self._on_run_state_change(True)
+            except Exception:
+                pass
 
         def _prog(msg: str):
             if self._log_fn:
@@ -449,13 +460,18 @@ class ScheduleDialog(tk.Toplevel):
                     pass
 
         def _worker():
-            res = run_scheduled_export(progress=_prog)
+            res = run_scheduled_export(progress=_prog, source="test")
             self.after(0, lambda r=res: self._on_run_finished(r))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_run_finished(self, res: dict):
         self._busy = False
+        if self._on_run_state_change:
+            try:
+                self._on_run_state_change(False)
+            except Exception:
+                pass
         if not self.winfo_exists():
             return
         self.run_now_btn.configure(state="normal")

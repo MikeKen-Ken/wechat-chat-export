@@ -285,6 +285,175 @@ class SchedulerUnitTests(unittest.TestCase):
             self.assertTrue(exp_mock.call_args.kwargs["overwrite_existing"])
             self.assertEqual(scheduler.load_schedule(cfg_p)["last_status"], "ok")
 
+    def test_run_history_persistence_truncation_and_detail_recording(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_p = root / "schedule.json"
+            set_p = root / "settings.json"
+            log_p = root / "logs" / "schedule.log"
+            lock_p = root / "schedule.lock"
+
+            # Save initial config with 35 history items -> truncated to MAX_RUN_HISTORY (30)
+            old_history = [
+                {
+                    "run_at": f"2026-11-{i + 1:02d} 22:00:00",
+                    "status": "ok",
+                    "summary": f"day-{i + 1}",
+                    "detail": "",
+                    "source": "scheduled",
+                }
+                for i in range(35)
+            ]
+            scheduler.save_schedule({
+                "enabled": True,
+                "time": "22:00",
+                "chats": [{"name": "布老师", "username": "wxid_bu", "is_group": False}],
+                "run_history": old_history,
+            }, path=cfg_p)
+            loaded = scheduler.load_schedule(cfg_p)
+            self.assertEqual(len(loaded["run_history"]), scheduler.MAX_RUN_HISTORY)
+            self.assertEqual(loaded["run_history"][0]["summary"], "day-6")
+
+            # Partial save without run_history preserves existing run_history
+            scheduler.save_schedule({
+                "enabled": True,
+                "time": "22:30",
+                "chats": [{"name": "布老师", "username": "wxid_bu", "is_group": False}],
+            }, path=cfg_p)
+            loaded_after = scheduler.load_schedule(cfg_p)
+            self.assertEqual(len(loaded_after["run_history"]), scheduler.MAX_RUN_HISTORY)
+            self.assertEqual(loaded_after["time"], "22:30")
+
+            # Run scheduled export with source="test" and mixed exported + failed chats
+            app_config.save_settings({"out_dir": str(root / "exports")}, path=set_p)
+            mock_ret = {
+                "selected_total": 3,
+                "exported": 1,
+                "skipped_up_to_date": 1,
+                "skipped_empty": 0,
+                "failed": 1,
+                "total_added_messages": 12,
+                "chats": [
+                    {"name": "布老师", "status": "exported", "added_message_count": 12},
+                    {"name": "项目群", "status": "skipped_up_to_date", "added_message_count": 0},
+                    {"name": "测试群", "status": "failed", "error": "RuntimeError: db locked\ntraceback..."},
+                ],
+            }
+            with (
+                patch.object(scheduler, "is_wechat_running", return_value=True),
+                patch.object(scheduler.exporter_core, "export_selected_chats", return_value=mock_ret),
+            ):
+                res = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p,
+                    settings_path=set_p,
+                    log_path=log_p,
+                    lock_path=lock_p,
+                    source="test",
+                )
+            self.assertEqual(res["status"], "partial")
+            self.assertIn("更新：布老师(+12)", res["detail"])
+            self.assertIn("失败：测试群(RuntimeError: db locked)", res["detail"])
+            self.assertTrue(res["run_at"])
+
+            final_cfg = scheduler.load_schedule(cfg_p)
+            last_entry = final_cfg["run_history"][-1]
+            self.assertEqual(last_entry["source"], "test")
+            self.assertEqual(last_entry["status"], "partial")
+            self.assertIn("布老师(+12)", last_entry["detail"])
+            log_text = log_p.read_text(encoding="utf-8")
+            self.assertIn("更新：布老师(+12)", log_text)
+            self.assertIn("失败：测试群(RuntimeError: db locked)", log_text)
+
+    def test_read_recent_schedule_runs_legacy_log_mix_and_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_p = root / "schedule.json"
+            log_p = root / "logs" / "schedule.log"
+            log_p.parent.mkdir(parents=True, exist_ok=True)
+
+            log_p.write_text(
+                "\n".join([
+                    "[2026-12-01 22:00:01] 微信未运行，已跳过本次定时增量导出。",
+                    "[2026-12-02 22:00:05] 开始每日定时增量导出：共 2 个目标会话。",
+                    "[2026-12-02 22:00:05] [1/2] 私聊：布老师",
+                    "[2026-12-02 22:00:05] 更新：布老师(+5)",
+                    "[2026-12-02 22:00:05] 完成：新增更新 1 个会话（共 +5 条消息），无新增 1 个，跳过空/未找到 0 个，失败 0 个。",
+                    "[2026-12-03 22:00:02] 完成：新增更新 0 个会话（共 +0 条消息），无新增 1 个，跳过空/未找到 0 个，失败 1 个。",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Pure legacy log fallback when schedule.json has no run_history
+            scheduler.save_schedule({"enabled": True, "time": "22:00", "chats": []}, path=cfg_p)
+            runs = scheduler.read_recent_schedule_runs(schedule_path=cfg_p, log_path=log_p, max_runs=10)
+            self.assertEqual(len(runs), 3)
+            self.assertEqual(runs[0]["status"], "skipped_wechat_not_running")
+            self.assertEqual(runs[1]["status"], "ok")
+            self.assertEqual(runs[1]["detail"], "更新：布老师(+5)")
+            self.assertEqual(runs[2]["status"], "partial")
+
+            # 2. Mixed: newer run_history entry + older legacy entries without duplication
+            scheduler.save_schedule({
+                "enabled": True,
+                "time": "22:00",
+                "chats": [],
+                "run_history": [
+                    {
+                        "run_at": "2026-12-03 22:00:02",
+                        "status": "partial",
+                        "summary": "完成：新增更新 0 个会话（共 +0 条消息），无新增 1 个，跳过空/未找到 0 个，失败 1 个。",
+                        "detail": "失败：测试群(timeout)",
+                        "source": "scheduled",
+                    },
+                    {
+                        "run_at": "2026-12-04 22:00:03",
+                        "status": "ok",
+                        "summary": "完成：新增更新 1 个会话（共 +3 条消息），无新增 1 个，跳过空/未找到 0 个，失败 0 个。",
+                        "detail": "更新：布老师(+3)",
+                        "source": "test",
+                    },
+                ],
+            }, path=cfg_p)
+            mixed = scheduler.read_recent_schedule_runs(schedule_path=cfg_p, log_path=log_p, max_runs=10)
+            self.assertEqual(len(mixed), 4)
+            self.assertEqual([r["run_at"] for r in mixed], [
+                "2026-12-01 22:00:01",
+                "2026-12-02 22:00:05",
+                "2026-12-03 22:00:02",
+                "2026-12-04 22:00:03",
+            ])
+            self.assertEqual(mixed[2]["detail"], "失败：测试群(timeout)")
+
+            # 3. Last-run fallback when both run_history and log file are empty
+            empty_cfg = root / "empty_sched.json"
+            scheduler.save_schedule({
+                "enabled": True,
+                "time": "22:00",
+                "chats": [],
+                "last_run_at": "2026-12-04 10:00:00",
+                "last_status": "empty",
+                "last_summary": "未配置任何定时导出好友或群聊，已跳过。",
+                "run_history": [],
+            }, path=empty_cfg)
+            fallback = scheduler.read_recent_schedule_runs(
+                schedule_path=empty_cfg,
+                log_path=root / "missing.log",
+                max_runs=10,
+            )
+            self.assertEqual(len(fallback), 1)
+            self.assertEqual(fallback[0]["status"], "empty")
+
+            # 4. Formatting output checks
+            lines_ok = scheduler.format_schedule_run_lines(mixed[3])
+            self.assertEqual(len(lines_ok), 2)
+            self.assertTrue(lines_ok[0].startswith("[定时试跑] 2026-12-04 22:00:03 | ✓ "))
+            self.assertEqual(lines_ok[1], "    └ 更新：布老师(+3)")
+            lines_skip = scheduler.format_schedule_run_lines(mixed[0])
+            self.assertEqual(len(lines_skip), 1)
+            self.assertTrue(lines_skip[0].startswith("[定时导出] 2026-12-01 22:00:01 | · "))
+            lines_warn = scheduler.format_schedule_run_lines(mixed[2])
+            self.assertTrue(lines_warn[0].startswith("[定时导出] 2026-12-03 22:00:02 | ⚠ "))
+
 
 if __name__ == "__main__":
     unittest.main()

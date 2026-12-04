@@ -37,7 +37,14 @@ from exporter_core import (
 from preview import open_chat_preview
 from app_range_ui import ExportScopePanel
 from app_schedule_ui import ScheduleDialog
-from scheduler import load_schedule, run_scheduled_export
+from scheduler import (
+    format_schedule_run_lines,
+    load_schedule,
+    read_recent_schedule_runs,
+    run_scheduled_export,
+    schedule_config_path,
+    schedule_log_path,
+)
 from wechat_data_dirs import choose_wechat_data_dir
 
 APP_TITLE = "微信聊天导出给大模型"
@@ -677,13 +684,21 @@ class App(tk.Tk):
         self.progress_bar = ttk.Progressbar(pad, mode="determinate", maximum=100)
         self.progress_bar.grid(row=13, column=0, sticky="ew", pady=(0, 6))
 
+        status_wrap = ttk.Frame(pad)
+        status_wrap.grid(row=14, column=0, sticky="nsew")
+        status_wrap.grid_columnconfigure(0, weight=1)
+        status_wrap.grid_rowconfigure(0, weight=1)
+
         self.status = tk.Text(
-            pad,
+            status_wrap,
             height=9,
             wrap="word",
             state="disabled",
         )
-        self.status.grid(row=14, column=0, sticky="nsew")
+        status_scroll = ttk.Scrollbar(status_wrap, orient="vertical", command=self.status.yview)
+        self.status.configure(yscrollcommand=status_scroll.set)
+        self.status.grid(row=0, column=0, sticky="nsew")
+        status_scroll.grid(row=0, column=1, sticky="ns")
 
         bottom = ttk.Frame(pad)
         bottom.grid(row=15, column=0, sticky="ew", pady=(10, 0))
@@ -794,9 +809,13 @@ class App(tk.Tk):
         self._history_by_name: dict[str, dict] = {}
         self._recent_by_name: dict[str, dict] = {}
         self._history_refresh_job = None
+        self._seen_schedule_keys: set[tuple[str, str, str]] = set()
+        self._schedule_files_sig: tuple[int, int] | None = None
+        self._schedule_test_running: bool = False
 
         self._sync_asr_controls()
         self._refresh_schedule_button()
+        self._load_initial_schedule_logs()
         self._refresh_history_and_combo()
         self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -835,6 +854,7 @@ class App(tk.Tk):
 
     def _poll_wechat_status(self):
         self._refresh_wechat_status()
+        self._poll_schedule_logs()
         self.after(5000, self._poll_wechat_status)
 
     def _schedule_history_refresh(self):
@@ -1118,6 +1138,91 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    @staticmethod
+    def _schedule_entry_key(entry: dict) -> tuple[str, str, str]:
+        return (
+            str(entry.get("run_at") or "").strip(),
+            str(entry.get("status") or "").strip(),
+            str(entry.get("summary") or "").strip(),
+        )
+
+    @staticmethod
+    def _current_schedule_files_sig() -> tuple[int, int]:
+        def _mtime_ns(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns if p.is_file() else 0
+            except OSError:
+                return 0
+        return (_mtime_ns(schedule_config_path()), _mtime_ns(schedule_log_path()))
+
+    def _load_initial_schedule_logs(self):
+        try:
+            self._schedule_files_sig = self._current_schedule_files_sig()
+            cfg = load_schedule()
+            runs = read_recent_schedule_runs(max_runs=10)
+            enabled = bool(cfg.get("enabled"))
+            target_cnt = len(cfg.get("chats") or [])
+            time_str = str(cfg.get("time") or "22:00")
+
+            if enabled:
+                if runs:
+                    self.log(
+                        f"[定时导出] 已开启：每天 {time_str} 自动增量导出 {target_cnt} 个会话"
+                        f"（最近 {len(runs)} 条运行记录）："
+                    )
+                else:
+                    self.log(
+                        f"[定时导出] 已开启：每天 {time_str} 自动增量导出 {target_cnt} 个会话，尚无运行记录。"
+                    )
+            elif runs:
+                self.log(f"[定时导出] 当前未开启，最近 {len(runs)} 条历史定时记录：")
+
+            for entry in runs:
+                self._seen_schedule_keys.add(self._schedule_entry_key(entry))
+                for line in format_schedule_run_lines(entry):
+                    self.log(line)
+        except Exception:
+            pass
+
+    def _mark_schedule_logs_seen(self):
+        try:
+            self._schedule_files_sig = self._current_schedule_files_sig()
+            for entry in read_recent_schedule_runs(max_runs=30):
+                self._seen_schedule_keys.add(self._schedule_entry_key(entry))
+        except Exception:
+            pass
+
+    def _on_schedule_test_state_change(self, running: bool):
+        self._schedule_test_running = bool(running)
+        if not running:
+            self._mark_schedule_logs_seen()
+            self._refresh_schedule_button()
+            self._refresh_history_and_combo()
+
+    def _poll_schedule_logs(self):
+        if self._schedule_test_running:
+            return
+        try:
+            sig = self._current_schedule_files_sig()
+            if sig == self._schedule_files_sig:
+                return
+            self._schedule_files_sig = sig
+            runs = read_recent_schedule_runs(max_runs=10)
+            new_entries = []
+            for entry in runs:
+                key = self._schedule_entry_key(entry)
+                if key not in self._seen_schedule_keys:
+                    self._seen_schedule_keys.add(key)
+                    new_entries.append(entry)
+            if new_entries:
+                for entry in new_entries:
+                    for line in format_schedule_run_lines(entry):
+                        self.log(line)
+                self._refresh_schedule_button()
+                self._refresh_history_and_combo()
+        except Exception:
+            pass
+
     def open_schedule_dialog(self):
         self._save_current_settings()
         dlg = ScheduleDialog(
@@ -1127,6 +1232,7 @@ class App(tk.Tk):
             current_name_getter=lambda: self.name_var.get(),
             log_fn=self.log,
             on_saved=self._refresh_schedule_button,
+            on_run_state_change=self._on_schedule_test_state_change,
         )
         self.wait_window(dlg)
         self._refresh_schedule_button()
