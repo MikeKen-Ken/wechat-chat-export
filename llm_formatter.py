@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import stat
 
-from export_range import _safe_int
+from export_range import _safe_int, msg_dedup_key as _msg_dedup_key
 
 _DATE_BANNER_RE = re.compile(r"^========== (\d{4}-\d{2}-\d{2}) ==========", re.M)
 
@@ -332,22 +332,6 @@ def split_text_by_date_chunks(
     ]
     index_path.write_text("\n".join(index_lines), encoding="utf-8", newline="\n")
     return out_paths
-
-
-def _msg_dedup_key(msg: dict) -> tuple:
-    server_id = msg.get("server_id")
-    if isinstance(server_id, dict):
-        srv = json.dumps(server_id, sort_keys=True)
-    elif server_id not in (None, "", 0):
-        srv = str(server_id)
-    else:
-        srv = ""
-    return (
-        _safe_int(msg.get("sort_seq")),
-        _safe_int(msg.get("local_id")),
-        srv,
-        str(msg.get("source_db") or ""),
-    )
 
 
 def _msg_sort_key(msg: dict) -> tuple:

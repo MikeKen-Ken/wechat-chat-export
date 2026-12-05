@@ -33,11 +33,20 @@ from PIL import Image, ImageStat
 
 import asr_engine
 from export_range import (
+    ExportPlan,
+    build_smart_diff_plan,
+    classify_incremental_candidates,
+    detect_recent_zero_message_gaps,
     extract_watermark_from_row,
+    load_exported_message_inventory,
     load_watermark,
+    merge_monotonic_watermark,
     parse_date_range,
     plan_export_scope,
+    row_cursor,
     save_watermark,
+    summarize_missing_media,
+    write_or_cleanup_missing_media_report,
 )
 from llm_formatter import (
     _msg_dedup_key,
@@ -47,7 +56,7 @@ from llm_formatter import (
     write_llm_compact_txt,
 )
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.2"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 RUST_SILK_URL = (
@@ -824,6 +833,135 @@ def count_rows(db: WeChatDB, username: str) -> int:
     return total
 
 
+def load_row_index(db: WeChatDB, username: str) -> list[dict]:
+    """Scan lightweight indexing columns across all message_*.db shards without reading blobs."""
+    md5hex = hashlib.md5(username.encode("utf-8")).hexdigest()
+    table = "Msg_" + md5hex
+    rows: list[dict] = []
+    wanted = ["local_id", "local_type", "server_id", "create_time", "sort_seq"]
+
+    for rel in db._message_dbs():
+        conn = db._open(rel)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                continue
+            cols = table_columns(conn, table)
+            select_cols = [c for c in wanted if c in cols]
+            if not select_cols:
+                continue
+            cur = conn.execute(f"SELECT {', '.join(select_cols)} FROM {table}")
+            names = [d[0] for d in cur.description]
+            for raw in cur.fetchall():
+                item = dict(zip(names, raw))
+                for c in wanted:
+                    item.setdefault(c, None)
+                item["_db_rel"] = rel
+                rows.append(item)
+        finally:
+            conn.close()
+
+    rows.sort(
+        key=lambda r: (
+            (r.get("sort_seq") or 0),
+            (r.get("local_id") or 0),
+        )
+    )
+    return rows
+
+
+def load_rows_by_targets(
+    db: WeChatDB,
+    username: str,
+    targets_by_db: dict[str, set[int] | None],
+) -> list[dict]:
+    """Fetch full message rows only for the targeted (shard, local_id) sets."""
+    if not targets_by_db:
+        return []
+    md5hex = hashlib.md5(username.encode("utf-8")).hexdigest()
+    table = "Msg_" + md5hex
+    rows: list[dict] = []
+    wanted = [
+        "local_id", "local_type", "server_id", "real_sender_id",
+        "create_time", "message_content", "source", "compress_content",
+        "packed_info_data", "sort_seq",
+    ]
+
+    for rel in db._message_dbs():
+        if rel not in targets_by_db:
+            continue
+        target_ids = targets_by_db[rel]
+        if target_ids is not None and not target_ids:
+            continue
+        conn = db._open(rel)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                continue
+            cols = table_columns(conn, table)
+            select_cols = [c for c in wanted if c in cols]
+            sender_index, map_status = _sender_map(conn)
+
+            if target_ids is None or "local_id" not in cols:
+                id_batches: list[list[int] | None] = [None]
+            else:
+                sorted_ids = sorted(target_ids)
+                id_batches = [
+                    sorted_ids[i : i + 500] for i in range(0, len(sorted_ids), 500)
+                ]
+
+            for batch in id_batches:
+                if batch is None:
+                    sql = "SELECT " + ", ".join(select_cols) + f" FROM {table}"
+                    params: list = []
+                else:
+                    placeholders = ", ".join("?" for _ in batch)
+                    sql = (
+                        "SELECT "
+                        + ", ".join(select_cols)
+                        + f" FROM {table} WHERE local_id IN ({placeholders})"
+                    )
+                    params = batch
+                cur = conn.execute(sql, params)
+                names = [d[0] for d in cur.description]
+                for raw in cur.fetchall():
+                    item = dict(zip(names, raw))
+                    for c in wanted:
+                        item.setdefault(c, None)
+                    item["_db_rel"] = rel
+                    sid = _sender_id(item["real_sender_id"])
+                    sender_username = _identity_username(sender_index.get(sid))
+                    if sid is None:
+                        sender_status = "invalid_sender_id"
+                    elif map_status != "resolved":
+                        sender_status = map_status
+                    elif sid not in sender_index:
+                        sender_status = "unmapped_sender_id"
+                    elif sender_username is None:
+                        sender_status = "invalid_sender_username"
+                    else:
+                        sender_status = "resolved"
+                    item["_sender_username"] = sender_username
+                    item["_sender_status"] = sender_status
+                    rows.append(item)
+        finally:
+            conn.close()
+
+    rows.sort(
+        key=lambda r: (
+            (r.get("sort_seq") or 0),
+            (r.get("local_id") or 0),
+        )
+    )
+    return rows
+
+
 def load_rows(
     db: WeChatDB,
     username: str,
@@ -1550,6 +1688,28 @@ def _write_image_from_row(
     # 找到了 .dat 且有密钥/旧格式可解，就优先输出它。
     dat_reason = None
     if dat_path is not None:
+        seq = row.get("sort_seq") or local_id or "image"
+        lid = local_id or "0"
+        suffix = (
+            "_thumb"
+            if variant.startswith("thumbnail")
+            else "_high" if variant == "high" else ""
+        )
+        if image_dir.is_dir():
+            for cand_ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+                cand = image_dir / f"{seq}_{lid}{suffix}{cand_ext}"
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        _ensure_writable(cand)
+                        return {
+                            "kind": "image",
+                            "path": str(cand),
+                            "variant": variant,
+                            "previewable": True,
+                        }, None
+                except OSError:
+                    pass
+
         aes_key = image_keys[0] if image_keys else None
         xor_key = image_keys[1] if image_keys else None
 
@@ -1632,6 +1792,7 @@ def _write_image_from_row(
                     )
                     out = image_dir / f"{seq}_{lid}{suffix}{ext}"
                     try:
+                        _ensure_writable(out)
                         out.write_bytes(data)
                     except OSError as exc:
                         dat_reason = f"图片写入失败：{exc}"
@@ -2891,9 +3052,64 @@ def _export_chat_impl(
     out_root = Path(out_root)
     base_chat_dir = out_root / safe_folder_name(folder_name or target_name)
 
-    # SQL pushdown for incremental mode when a numeric sort_seq watermark exists.
+    existing_full_data: dict | None = None
+    existing_map: dict[tuple, dict] = {}
+    smart_diff_enabled = False
+    if incremental:
+        existing_full_data, existing_map = load_exported_message_inventory(
+            base_chat_dir,
+            include_deltas=(not overwrite_existing),
+        )
+        smart_diff_enabled = bool(existing_map)
+
+    # Smart diff for incremental mode when existing exports are present;
+    # otherwise fall back to SQL pushdown via numeric sort_seq watermark.
     def _read_rows():
         override = None
+        diff_info = None
+        wm_before = None
+        if smart_diff_enabled:
+            index_rows = load_row_index(db, username)
+            if not index_rows:
+                raise EmptyConversationError("没有读取到该会话的消息。")
+            override = len(index_rows)
+            wm_before = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
+            retry_opts = (
+                {
+                    "images": bool(export_images),
+                    "files": bool(export_files),
+                    "voices": bool(export_voices),
+                    "videos": bool(export_videos),
+                    "transcribe": bool(transcribe_voices),
+                    "retranscribe": bool(retranscribe),
+                }
+                if overwrite_existing
+                else None
+            )
+            diff_info = classify_incremental_candidates(
+                index_rows,
+                existing_map,
+                wm_before,
+                retry_media_opts=retry_opts,
+                date_range=date_spec,
+            )
+            needed = diff_info["missing_rows"] + diff_info["repair_rows"]
+            needed_keys = {_msg_dedup_key(r) for r in needed}
+            targets_by_db: dict[str, set[int] | None] = {}
+            for r in needed:
+                rel = r.get("_db_rel")
+                if not rel:
+                    continue
+                lid = r.get("local_id")
+                if lid is None:
+                    targets_by_db[rel] = None
+                elif rel not in targets_by_db:
+                    targets_by_db[rel] = {int(lid)}
+                elif targets_by_db[rel] is not None:
+                    targets_by_db[rel].add(int(lid))
+            loaded_raw = load_rows_by_targets(db, username, targets_by_db) if targets_by_db else []
+            loaded = [r for r in loaded_raw if _msg_dedup_key(r) in needed_keys]
+            return loaded, override, diff_info, wm_before
         if incremental and not date_spec:
             wm = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
             last_seq = int(wm.get("last_sort_seq") or 0) if isinstance(wm, dict) else 0
@@ -2920,9 +3136,9 @@ def _export_chat_impl(
             loaded = load_rows(db, username)
             if not loaded:
                 raise EmptyConversationError("没有读取到该会话的消息。")
-        return loaded, override
+        return loaded, override, None, None
 
-    rows, total_rows_override = _run_with_checkpoint_retry(
+    rows, total_rows_override, diff_info, smart_wm_before = _run_with_checkpoint_retry(
         db,
         _read_rows,
         retries=2,
@@ -2931,39 +3147,128 @@ def _export_chat_impl(
         cancel_event=cancel_event,
     )
 
-    plan = plan_export_scope(
-        rows,
-        out_root=out_root,
-        base_chat_dir=base_chat_dir,
-        username=username,
-        start_date=start_date,
-        end_date=end_date,
-        incremental=incremental,
-        overwrite_existing=overwrite_existing,
-    )
-    if total_rows_override is not None:
-        plan.total_rows = total_rows_override
+    if diff_info is not None:
+        plan = build_smart_diff_plan(
+            rows,
+            total_rows=total_rows_override if total_rows_override is not None else len(rows),
+            base_chat_dir=base_chat_dir,
+            watermark_before=smart_wm_before,
+            diff_info=diff_info,
+            date_range=date_spec,
+            end_date=end_date,
+            overwrite_existing=overwrite_existing,
+        )
+    else:
+        plan = plan_export_scope(
+            rows,
+            out_root=out_root,
+            base_chat_dir=base_chat_dir,
+            username=username,
+            start_date=start_date,
+            end_date=end_date,
+            incremental=incremental,
+            overwrite_existing=overwrite_existing,
+        )
+        if total_rows_override is not None:
+            plan.total_rows = total_rows_override
 
-    if plan.empty_reason is not None:
-        if plan.empty_reason == "no_new_messages":
-            last_text = (
-                (plan.watermark_before or {}).get("last_time_text")
-                or str((plan.watermark_before or {}).get("last_sort_seq") or "")
+    enabled_kinds: set[str] = set()
+    if export_images:
+        enabled_kinds.add("image")
+    if export_files:
+        enabled_kinds.add("file")
+    if export_voices:
+        enabled_kinds.add("voice")
+    if export_videos:
+        enabled_kinds.add("video")
+
+    def _build_reminder_bundle(
+        messages_list: list[dict],
+        target_dir: Path,
+        *,
+        allow_write_report: bool,
+        check_gaps: bool,
+    ) -> tuple[dict, Path | None, list[str]]:
+        missing_summary = summarize_missing_media(
+            messages_list,
+            enabled_kinds=enabled_kinds,
+        )
+        rep_path = (
+            write_or_cleanup_missing_media_report(target_dir, target_name, missing_summary)
+            if allow_write_report
+            else None
+        )
+        gaps = detect_recent_zero_message_gaps(messages_list) if check_gaps else []
+        return missing_summary, rep_path, gaps
+
+    def _log_reminder_bundle(missing_summary: dict, rep_path: Path | None, gaps: list[str], *, repaired_n: int = 0):
+        total_missing = int(missing_summary.get("total_count") or 0)
+        if total_missing > 0:
+            day_n = int(missing_summary.get("day_count") or 0)
+            log(f"待补下载附件提醒：发现 {total_missing} 项附件未缓存到本机（涉及 {day_n} 天），建议按以下时间在电脑微信内点开加载后再增量补齐：")
+            for line in (missing_summary.get("compact_lines") or [])[:5]:
+                log(f"  · {line}")
+            if len(missing_summary.get("compact_lines") or []) > 5:
+                log(f"  · … 其余 {len(missing_summary['compact_lines']) - 5} 天详见清单文件")
+            if rep_path is not None:
+                log(f"  · 完整清单已保存：{rep_path}")
+        elif repaired_n > 0:
+            log("历史缺失附件已全部补齐，待下载清单已自动清理。")
+        if gaps:
+            log(
+                f"疑似空档日参考（高频会话当天 0 条记录）：{'、'.join(gaps)}"
+                "；若当天有过聊天，请先从手机同步到电脑再点「仅导出新增」。"
             )
-            log(f"没有新增消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
-        else:
-            log(f"{plan.scope_label}：没有符合条件的消息，跳过导出。")
-        _emit_pct(progress_pct, 1, 1)
+
+    def _empty_incremental_result(no_new: bool, no_match: bool) -> dict:
+        empty_summary = {
+            "total_count": 0,
+            "day_count": 0,
+            "by_kind": {},
+            "dates": [],
+            "date_keys": [],
+            "compact_lines": [],
+        }
+        rep_path = None
+        gaps: list[str] = []
+        if no_new and isinstance(existing_full_data, dict) and isinstance(existing_full_data.get("messages"), list):
+            empty_summary, rep_path, gaps = _build_reminder_bundle(
+                existing_full_data["messages"],
+                base_chat_dir,
+                allow_write_report=bool(overwrite_existing),
+                check_gaps=True,
+            )
+            _log_reminder_bundle(empty_summary, rep_path, gaps)
+            if isinstance(plan.watermark_before, dict) and (
+                plan.watermark_before.get("missing_media_count") != empty_summary["total_count"]
+                or plan.watermark_before.get("missing_media_days") != empty_summary["day_count"]
+            ):
+                synced_wm = dict(plan.watermark_before)
+                synced_wm["missing_media_count"] = int(empty_summary["total_count"])
+                synced_wm["missing_media_days"] = int(empty_summary["day_count"])
+                try:
+                    save_watermark(out_root, username, synced_wm)
+                except OSError:
+                    pass
         return {
             "chat_name": target_name,
             "is_group": is_group,
             "message_count": 0,
             "added_message_count": 0,
+            "backfill_message_count": 0,
+            "backfill_dates": {},
+            "repaired_media_count": 0,
+            "missing_media_count": int(empty_summary.get("total_count") or 0),
+            "missing_media_days": int(empty_summary.get("day_count") or 0),
+            "missing_media_summary": empty_summary,
+            "missing_media_report": str(rep_path.resolve()) if rep_path else None,
+            "suspected_gap_dates": gaps,
             "total_chat_messages": plan.total_rows,
             "export_mode": plan.mode,
             "scope_label": plan.scope_label,
-            "no_new_messages": plan.empty_reason == "no_new_messages",
-            "no_matching_messages": plan.empty_reason == "no_matching_messages",
+            "no_new_messages": no_new,
+            "no_matching_messages": no_match,
+            "merged_from_existing": False,
             "watermark_before": plan.watermark_before,
             "watermark_after": plan.watermark_before,
             "sender_resolution_counts": {},
@@ -2976,10 +3281,42 @@ def _export_chat_impl(
             "json": None,
         }
 
+    if plan.empty_reason is not None:
+        if plan.empty_reason == "no_new_messages":
+            last_text = (
+                (plan.watermark_before or {}).get("last_time_text")
+                or str((plan.watermark_before or {}).get("last_sort_seq") or "")
+            )
+            if diff_info is not None:
+                log(f"没有新增或缺失消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
+            else:
+                log(f"没有新增消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
+        else:
+            log(f"{plan.scope_label}：没有符合条件的消息，跳过导出。")
+        _emit_pct(progress_pct, 1, 1)
+        return _empty_incremental_result(
+            plan.empty_reason == "no_new_messages",
+            plan.empty_reason == "no_matching_messages",
+        )
+
     rows = plan.rows
     chat_dir = plan.target_dir
     chat_dir.mkdir(parents=True, exist_ok=True)
-    if plan.mode != "full":
+    if diff_info is not None:
+        backfill_dates = diff_info.get("backfill_dates") or {}
+        if backfill_dates:
+            date_items = list(backfill_dates.items())
+            preview_str = "、".join(f"{d}: {cnt} 条" for d, cnt in date_items[:5])
+            if len(date_items) > 5:
+                preview_str += f" 等共 {len(date_items)} 天"
+            log(f"发现历史缺失记录（{preview_str}），将与新增消息一并查漏补缺。")
+        if diff_info.get("repair_rows"):
+            if retranscribe:
+                log(f"检测到 {len(diff_info['repair_rows'])} 条历史消息需要补齐附件或重新识别语音，将顺便处理。")
+            else:
+                log(f"检测到 {len(diff_info['repair_rows'])} 条历史消息存在未导出成功的附件/语音转文字，将顺便尝试补齐。")
+        log(f"{plan.scope_label}：命中 {len(rows)}/{plan.total_rows} 条消息。")
+    elif plan.mode != "full":
         log(f"{plan.scope_label}：命中 {len(rows)}/{plan.total_rows} 条消息。")
 
     cache = index_cache if index_cache is not None else {}
@@ -3130,6 +3467,9 @@ def _export_chat_impl(
         asr_failures = Counter()
         own_asr_recognizer = False
         own_voice_session = None
+        model_spec = None
+        model_short = ""
+        asr_bundle_key = None
 
         image_dir = chat_dir / "media" / "images"
         file_dir = chat_dir / "media" / "files"
@@ -3152,37 +3492,12 @@ def _export_chat_impl(
                 asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords, str(gpu_engine_dir or ""))
                 if asr_bundle_key in cache:
                     asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
-                    log(f"复用已加载的 {model_short} 本地语音识别模型。")
+                    if asr_recognizer is not None:
+                        log(f"复用已加载的 {model_short} 本地语音识别模型。")
                 else:
-                    if model_spec.get("backend") == "gpu_worker":
-                        log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
-                        asr_recognizer = _create_local_asr_recognizer(
-                            selected_asr_model,
-                            hotwords=norm_hotwords,
-                            gpu_engine_dir=gpu_engine_dir,
-                        )
-                        own_asr_recognizer = True
-                        gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
-                        vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
-                        log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
-                    else:
-                        threads = asr_engine.default_asr_threads()
-                        log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
-                        asr_recognizer = _create_local_asr_recognizer(
-                            selected_asr_model,
-                            hotwords=norm_hotwords,
-                            num_threads=threads,
-                        )
-                        own_asr_recognizer = True
-                        log("本地语音识别已就绪。")
                     asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
                     if index_cache is not None:
-                        cache[asr_bundle_key] = (
-                            asr_recognizer,
-                            asr_cache_path,
-                            asr_cache,
-                        )
-                        own_asr_recognizer = False
+                        cache[asr_bundle_key] = (None, asr_cache_path, asr_cache)
 
             if voice_rows_exist:
                 if "voice_session" in cache and cache["voice_session"] is not None:
@@ -3377,6 +3692,43 @@ def _export_chat_impl(
                     asr_failures["语音未成功转换为 WAV，无法进行本地识别"] += 1
                     _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
 
+            if asr_targets and not uncached_items:
+                log("全部待处理语音均已命中本地转写缓存，无需加载语音识别引擎。")
+
+            if uncached_items and asr_recognizer is None:
+                _check_cancelled(cancel_event)
+                if model_spec is None:
+                    model_spec = asr_engine.ASR_MODELS[selected_asr_model]
+                    model_short = model_spec["short_name"]
+                if model_spec.get("backend") == "gpu_worker":
+                    log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
+                    asr_recognizer = _create_local_asr_recognizer(
+                        selected_asr_model,
+                        hotwords=norm_hotwords,
+                        gpu_engine_dir=gpu_engine_dir,
+                    )
+                    gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
+                    vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
+                    log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
+                else:
+                    threads = asr_engine.default_asr_threads()
+                    log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
+                    asr_recognizer = _create_local_asr_recognizer(
+                        selected_asr_model,
+                        hotwords=norm_hotwords,
+                        num_threads=threads,
+                    )
+                    log("本地语音识别已就绪。")
+                if index_cache is not None and asr_bundle_key is not None:
+                    cache[asr_bundle_key] = (
+                        asr_recognizer,
+                        asr_cache_path,
+                        asr_cache,
+                    )
+                    own_asr_recognizer = False
+                else:
+                    own_asr_recognizer = True
+
             def _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason):
                 nonlocal asr_cache_dirty, asr_unsaved_count
                 if asr_text:
@@ -3475,30 +3827,74 @@ def _export_chat_impl(
     json_path = chat_dir / f"{plan.file_prefix}_parsed.json"
 
     added_count = len(parsed)
+    repaired_media_count = 0
+    backfill_count = int((diff_info or {}).get("backfill_count") or 0)
+    backfill_dates = dict((diff_info or {}).get("backfill_dates") or {})
     final_messages = parsed
     final_type_counts = type_counts
     final_sender_counts = dict(sender_counts)
     merged_from_existing = False
 
-    if plan.mode == "incremental" and overwrite_existing and json_path.is_file():
-        try:
-            existing_data = json.loads(json_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            log(f"读取已有主文件失败，将备份原文件后重建：{exc}")
+    if plan.mode == "incremental" and overwrite_existing and (existing_full_data is not None or json_path.is_file()):
+        existing_data = existing_full_data
+        if existing_data is None:
             try:
-                backup_path = json_path.with_suffix(".json.bak")
-                shutil.copy2(json_path, backup_path)
-            except OSError:
-                pass
-            existing_data = None
+                existing_data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                log(f"读取已有主文件失败，将备份原文件后重建：{exc}")
+                try:
+                    backup_path = json_path.with_suffix(".json.bak")
+                    shutil.copy2(json_path, backup_path)
+                except OSError:
+                    pass
+                existing_data = None
 
         if isinstance(existing_data, dict) and isinstance(existing_data.get("messages"), list):
+            repair_keys = set((diff_info or {}).get("repair_keys") or ())
             merged_map = {}
             for old_msg in existing_data["messages"]:
                 if isinstance(old_msg, dict):
                     merged_map[_msg_dedup_key(old_msg)] = old_msg
+
+            added_count = 0
             for new_msg in parsed:
-                merged_map[_msg_dedup_key(new_msg)] = new_msg
+                k = _msg_dedup_key(new_msg)
+                if k in repair_keys and k in merged_map:
+                    old_msg = merged_map[k]
+                    old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+                    new_media = new_msg.get("media") if isinstance(new_msg.get("media"), dict) else None
+                    old_ok = bool(old_media and old_media.get("available") and old_media.get("path"))
+                    new_ok = bool(new_media and new_media.get("available") and new_media.get("path"))
+                    old_tr = str(old_msg.get("transcript") or (old_media or {}).get("transcript") or "").strip()
+                    new_tr = str(new_msg.get("transcript") or (new_media or {}).get("transcript") or "").strip()
+                    tr_updated = bool(new_tr) and ((not old_tr) or (retranscribe and new_tr != old_tr))
+                    if (new_ok and not old_ok) or tr_updated:
+                        updated_msg = dict(old_msg)
+                        if new_ok:
+                            updated_msg["media"] = dict(new_media)
+                        if tr_updated:
+                            updated_msg["transcript"] = new_tr
+                            updated_msg["transcript_source"] = (
+                                new_msg.get("transcript_source")
+                                or (new_media or {}).get("transcript_source")
+                            )
+                            if isinstance(updated_msg.get("media"), dict):
+                                updated_msg["media"] = dict(updated_msg["media"])
+                                updated_msg["media"]["transcript"] = new_tr
+                                if updated_msg["transcript_source"]:
+                                    updated_msg["media"]["transcript_source"] = updated_msg["transcript_source"]
+                        merged_map[k] = updated_msg
+                        repaired_media_count += 1
+                else:
+                    if k not in merged_map:
+                        added_count += 1
+                    merged_map[k] = new_msg
+
+            if diff_info is not None and added_count == 0 and repaired_media_count == 0:
+                log("没有新增或缺失消息，且历史缺失附件仍未下载就绪，跳过覆盖原文件。")
+                _emit_pct(progress_pct, 1, 1)
+                return _empty_incremental_result(True, False)
+
             final_messages = sorted(merged_map.values(), key=_msg_sort_key)
 
             recomputed_types = {}
@@ -3553,10 +3949,28 @@ def _export_chat_impl(
         chunk_target = compact_txt_path or txt_path
         chunk_files = split_text_by_date_chunks(chunk_target, int(split_chars))
 
+    is_first_incremental_baseline = (
+        plan.mode == "incremental"
+        and plan.watermark_before is None
+        and not merged_from_existing
+    )
+    allow_report = (plan.mode == "full") or (
+        plan.mode == "incremental" and (overwrite_existing or is_first_incremental_baseline)
+    )
+    check_gaps = (plan.mode == "full") or (
+        plan.mode == "incremental" and (merged_from_existing or is_first_incremental_baseline)
+    )
+    missing_media_summary, missing_media_report_path, suspected_gap_dates = _build_reminder_bundle(
+        final_messages,
+        chat_dir,
+        allow_write_report=allow_report,
+        check_gaps=check_gaps,
+    )
+
     watermark_after = plan.watermark_before
     if plan.should_update_watermark and rows:
-        watermark_after = extract_watermark_from_row(
-            rows[-1],
+        candidate_wm = extract_watermark_from_row(
+            max(rows, key=row_cursor),
             target_name,
             plan.mode,
             None,
@@ -3564,6 +3978,17 @@ def _export_chat_impl(
             is_group=is_group,
             output_dir_name=chat_dir.name,
         )
+        watermark_after = merge_monotonic_watermark(
+            plan.watermark_before,
+            candidate_wm,
+            message_count=len(final_messages),
+            export_mode=plan.mode,
+            output_dir_name=chat_dir.name,
+        )
+    if isinstance(watermark_after, dict) and allow_report:
+        watermark_after = dict(watermark_after)
+        watermark_after["missing_media_count"] = int(missing_media_summary.get("total_count") or 0)
+        watermark_after["missing_media_days"] = int(missing_media_summary.get("day_count") or 0)
 
     date_range_meta = (
         {
@@ -3587,6 +4012,12 @@ def _export_chat_impl(
                 "total_chat_messages": plan.total_rows,
                 "message_count": len(final_messages),
                 "added_message_count": added_count,
+                "backfill_message_count": backfill_count,
+                "backfill_dates": backfill_dates,
+                "repaired_media_count": repaired_media_count,
+                "missing_media_count": int(missing_media_summary.get("total_count") or 0),
+                "missing_media_days": int(missing_media_summary.get("day_count") or 0),
+                "suspected_gap_dates": suspected_gap_dates,
                 "watermark_before": plan.watermark_before,
                 "watermark_after": watermark_after,
                 "type_counts": final_type_counts,
@@ -3601,15 +4032,6 @@ def _export_chat_impl(
         save_watermark(out_root, username, watermark_after)
 
     if overwrite_existing and plan.mode == "full":
-        enabled_kinds = set()
-        if export_images:
-            enabled_kinds.add("image")
-        if export_files:
-            enabled_kinds.add("file")
-        if export_voices:
-            enabled_kinds.add("voice")
-        if export_videos:
-            enabled_kinds.add("video")
         cleaned_items = _cleanup_stale_full_export_artifacts(
             chat_dir,
             keep_compact=bool(compact_txt_path),
@@ -3630,7 +4052,13 @@ def _export_chat_impl(
                 pass
 
     if plan.mode == "incremental" and merged_from_existing:
-        log(f"增量追加完成：本次新增 {added_count} 条，已更新原文件（当前共 {len(final_messages)} 条消息）")
+        extras = []
+        if backfill_count > 0:
+            extras.append(f"含历史补漏 {backfill_count} 条")
+        if repaired_media_count > 0:
+            extras.append(f"补齐附件/转写 {repaired_media_count} 条")
+        extra_str = f"（{'，'.join(extras)}）" if extras else ""
+        log(f"增量合并完成：本次新增 {added_count} 条{extra_str}，已更新原文件（当前共 {len(final_messages)} 条消息）")
     else:
         log(f"完成：{len(final_messages)} 条消息")
     summaries = [
@@ -3664,17 +4092,33 @@ def _export_chat_impl(
             )
             log(f"语音转文字提示：{summary}")
 
+    _log_reminder_bundle(
+        missing_media_summary,
+        missing_media_report_path,
+        suspected_gap_dates,
+        repaired_n=repaired_media_count,
+    )
+
     _emit_pct(progress_pct, 1, 1)
     return {
         "chat_name": target_name,
         "is_group": is_group,
         "message_count": len(final_messages),
         "added_message_count": added_count,
+        "backfill_message_count": backfill_count,
+        "backfill_dates": backfill_dates,
+        "repaired_media_count": repaired_media_count,
+        "missing_media_count": int(missing_media_summary.get("total_count") or 0),
+        "missing_media_days": int(missing_media_summary.get("day_count") or 0),
+        "missing_media_summary": missing_media_summary,
+        "missing_media_report": str(missing_media_report_path.resolve()) if missing_media_report_path else None,
+        "suspected_gap_dates": suspected_gap_dates,
         "total_chat_messages": plan.total_rows,
         "export_mode": plan.mode,
         "scope_label": plan.scope_label,
         "no_new_messages": False,
         "no_matching_messages": False,
+        "merged_from_existing": bool(merged_from_existing),
         "watermark_before": plan.watermark_before,
         "watermark_after": watermark_after,
         "sender_resolution_counts": final_sender_counts,
@@ -4065,6 +4509,10 @@ def _export_all_chats_impl(
             else:
                 if result.get("no_new_messages"):
                     entry["status"] = "skipped_up_to_date"
+                    if result.get("missing_media_count"):
+                        entry["missing_media_count"] = int(result["missing_media_count"])
+                    if result.get("missing_media_report"):
+                        entry["missing_media_report"] = result["missing_media_report"]
                     skipped_empty += 1
                 elif result.get("no_matching_messages"):
                     entry["status"] = "skipped_empty_range"
@@ -4090,6 +4538,16 @@ def _export_all_chats_impl(
                         "json": result["json"],
                         "media_stats": result["media_stats"],
                         "sender_resolution_counts": result["sender_resolution_counts"],
+                        **(
+                            {"missing_media_count": int(result["missing_media_count"])}
+                            if result.get("missing_media_count")
+                            else {}
+                        ),
+                        **(
+                            {"missing_media_report": result["missing_media_report"]}
+                            if result.get("missing_media_report")
+                            else {}
+                        ),
                     })
                     exported += 1
                     total_messages += result["message_count"]
@@ -4376,9 +4834,20 @@ def _export_selected_chats_impl(
                 failed += 1
                 log(f"该会话导出失败，继续下一个：{entry['error']}")
             else:
+                mm_summary = res.get("missing_media_summary") or {}
+                mm_count = int(res.get("missing_media_count") or mm_summary.get("total_count") or 0)
+                mm_days = int(res.get("missing_media_days") or mm_summary.get("day_count") or 0)
+                mm_dates = list((mm_summary.get("date_keys") or [])[:5])
+                mm_report = res.get("missing_media_report")
+                gaps = list(res.get("suspected_gap_dates") or [])
                 if res.get("no_new_messages"):
                     entry["status"] = "skipped_up_to_date"
                     entry["output_dir"] = res.get("output_dir")
+                    entry["missing_media_count"] = mm_count
+                    entry["missing_media_days"] = mm_days
+                    entry["missing_media_dates"] = mm_dates
+                    entry["missing_media_report"] = mm_report
+                    entry["suspected_gap_dates"] = gaps
                     skipped_up_to_date += 1
                 elif res.get("no_matching_messages"):
                     entry["status"] = "skipped_empty"
@@ -4395,6 +4864,11 @@ def _export_selected_chats_impl(
                         "output_dir": res.get("output_dir"),
                         "json": res.get("json"),
                         "media_stats": res.get("media_stats"),
+                        "missing_media_count": mm_count,
+                        "missing_media_days": mm_days,
+                        "missing_media_dates": mm_dates,
+                        "missing_media_report": mm_report,
+                        "suspected_gap_dates": gaps,
                     })
                     exported += 1
                     total_added_messages += added_n
@@ -4413,6 +4887,8 @@ def _export_selected_chats_impl(
             batch_voice_session.close()
 
     _emit_pct(progress_pct, len(normalized_targets), len(normalized_targets))
+    total_missing_media = sum(int(item.get("missing_media_count") or 0) for item in results)
+    chats_with_missing_media = sum(1 for item in results if int(item.get("missing_media_count") or 0) > 0)
     return {
         "selected_total": len(normalized_targets),
         "exported": exported,
@@ -4421,6 +4897,8 @@ def _export_selected_chats_impl(
         "failed": failed,
         "total_added_messages": total_added_messages,
         "total_messages": total_messages,
+        "total_missing_media": total_missing_media,
+        "chats_with_missing_media": chats_with_missing_media,
         "output_dir": str(out_root.resolve()),
         "chats": results,
     }
