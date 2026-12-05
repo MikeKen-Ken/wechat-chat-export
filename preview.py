@@ -9,15 +9,18 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
+from window_utils import place_child_window
+
 
 class ChatPreview(tk.Toplevel):
     PAGE_SIZE = 100
 
     def __init__(self, parent, json_path):
         super().__init__(parent)
+        self.withdraw()
         self.title("聊天预览")
-        self.geometry("920x720")
         self.minsize(720, 520)
+        self.transient(parent)
 
         self.json_path = Path(json_path)
         self.chat_dir = self.json_path.parent
@@ -95,6 +98,14 @@ class ChatPreview(tk.Toplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._render()
+        place_child_window(
+            self,
+            parent,
+            width=920,
+            height=720,
+            min_size=(720, 520),
+            modal=False,
+        )
         self.after(80, lambda: self.text.yview_moveto(1.0))
 
     def _configure_tags(self):

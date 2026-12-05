@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import subprocess
@@ -46,7 +47,7 @@ from llm_formatter import (
     write_llm_compact_txt,
 )
 
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 RUST_SILK_URL = (
@@ -920,6 +921,57 @@ def load_rows(
         )
     )
     return rows
+
+
+def _is_transient_checkpoint_error(exc: BaseException) -> bool:
+    """Detect transient SQLite/WCDB errors caused by WeChat checkpointing."""
+    msg = str(exc or "").lower()
+    if "checkpoint" in msg:
+        return True
+    if isinstance(exc, sqlite3.DatabaseError) and any(
+        tok in msg for tok in ("malformed", "locked", "busy")
+    ):
+        return True
+    return False
+
+
+def _run_with_checkpoint_retry(
+    db,
+    fn,
+    *,
+    retries: int = 2,
+    delay: float = 2.5,
+    progress=None,
+    cancel_event=None,
+):
+    """Run a DB operation with short backoff retries on transient checkpoint races."""
+    total_retries = max(0, int(retries))
+    for attempt in range(total_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= total_retries or not _is_transient_checkpoint_error(exc):
+                raise
+            _check_cancelled(cancel_event)
+            if progress:
+                try:
+                    progress(
+                        f"检测到微信正在写入数据库（checkpoint），"
+                        f"{delay:.1f} 秒后自动重试（第 {attempt + 1}/{total_retries} 次）…"
+                    )
+                except Exception:
+                    pass
+            remaining = max(0.0, float(delay))
+            while remaining > 0:
+                step = min(0.25, remaining)
+                time.sleep(step)
+                remaining -= step
+                _check_cancelled(cancel_event)
+            if db is not None and hasattr(db, "_invalidate_cache"):
+                try:
+                    db._invalidate_cache()
+                except Exception:
+                    pass
 
 
 def fmt_time(ts) -> str:
@@ -2840,33 +2892,44 @@ def _export_chat_impl(
     base_chat_dir = out_root / safe_folder_name(folder_name or target_name)
 
     # SQL pushdown for incremental mode when a numeric sort_seq watermark exists.
-    total_rows_override = None
-    if incremental and not date_spec:
-        wm = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
-        last_seq = int(wm.get("last_sort_seq") or 0) if isinstance(wm, dict) else 0
-        if last_seq > 0:
-            total_rows_override = count_rows(db, username)
-            if total_rows_override == 0:
+    def _read_rows():
+        override = None
+        if incremental and not date_spec:
+            wm = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
+            last_seq = int(wm.get("last_sort_seq") or 0) if isinstance(wm, dict) else 0
+            if last_seq > 0:
+                override = count_rows(db, username)
+                if override == 0:
+                    raise EmptyConversationError("没有读取到该会话的消息。")
+                loaded = load_rows(db, username, min_sort_seq=last_seq)
+            else:
+                loaded = load_rows(db, username)
+                if not loaded:
+                    raise EmptyConversationError("没有读取到该会话的消息。")
+        elif date_spec is not None and not incremental:
+            override = count_rows(db, username)
+            if override == 0:
                 raise EmptyConversationError("没有读取到该会话的消息。")
-            rows = load_rows(db, username, min_sort_seq=last_seq)
+            loaded = load_rows(
+                db,
+                username,
+                start_ts=date_spec.start_ts,
+                end_ts=date_spec.end_ts,
+            )
         else:
-            rows = load_rows(db, username)
-            if not rows:
+            loaded = load_rows(db, username)
+            if not loaded:
                 raise EmptyConversationError("没有读取到该会话的消息。")
-    elif date_spec is not None and not incremental:
-        total_rows_override = count_rows(db, username)
-        if total_rows_override == 0:
-            raise EmptyConversationError("没有读取到该会话的消息。")
-        rows = load_rows(
-            db,
-            username,
-            start_ts=date_spec.start_ts,
-            end_ts=date_spec.end_ts,
-        )
-    else:
-        rows = load_rows(db, username)
-        if not rows:
-            raise EmptyConversationError("没有读取到该会话的消息。")
+        return loaded, override
+
+    rows, total_rows_override = _run_with_checkpoint_retry(
+        db,
+        _read_rows,
+        retries=2,
+        delay=2.5,
+        progress=progress,
+        cancel_event=cancel_event,
+    )
 
     plan = plan_export_scope(
         rows,
@@ -4174,6 +4237,8 @@ def _export_selected_chats_impl(
     transcribe_voices=True,
     db_dir=None,
     workdir=None,
+    start_date=None,
+    end_date=None,
     incremental=True,
     asr_model: str | None = None,
     asr_hotwords: str = "",
@@ -4231,7 +4296,7 @@ def _export_selected_chats_impl(
         index_cache["voice_session"] = batch_voice_session
 
     results = []
-    exported = skipped_up_to_date = skipped_empty = failed = total_added_messages = 0
+    exported = skipped_up_to_date = skipped_empty = failed = total_added_messages = total_messages = 0
 
     try:
         total_n = len(normalized_targets)
@@ -4261,32 +4326,42 @@ def _export_selected_chats_impl(
                 "added_message_count": 0,
                 "message_count": 0,
                 "output_dir": None,
+                "json": None,
                 "media_stats": None,
                 "error": None,
             }
             try:
-                res = _export_chat_impl(
-                    keyword=kw,
-                    out_root=out_root,
+                res = _run_with_checkpoint_retry(
+                    db,
+                    lambda: _export_chat_impl(
+                        keyword=kw,
+                        out_root=out_root,
+                        progress=progress,
+                        export_images=export_images,
+                        export_files=export_files,
+                        export_voices=export_voices,
+                        export_videos=export_videos,
+                        transcribe_voices=transcribe_voices,
+                        db=db,
+                        contact=contact,
+                        folder_name=None,
+                        index_cache=index_cache,
+                        start_date=start_date,
+                        end_date=end_date,
+                        incremental=incremental,
+                        asr_model=asr_model,
+                        asr_hotwords=asr_hotwords,
+                        retranscribe=retranscribe,
+                        llm_compact=llm_compact,
+                        split_chars=split_chars,
+                        cancel_event=cancel_event,
+                        overwrite_existing=overwrite_existing,
+                        gpu_engine_dir=gpu_engine_dir,
+                    ),
+                    retries=1,
+                    delay=2.5,
                     progress=progress,
-                    export_images=export_images,
-                    export_files=export_files,
-                    export_voices=export_voices,
-                    export_videos=export_videos,
-                    transcribe_voices=transcribe_voices,
-                    db=db,
-                    contact=contact,
-                    folder_name=None,
-                    index_cache=index_cache,
-                    incremental=incremental,
-                    asr_model=asr_model,
-                    asr_hotwords=asr_hotwords,
-                    retranscribe=retranscribe,
-                    llm_compact=llm_compact,
-                    split_chars=split_chars,
                     cancel_event=cancel_event,
-                    overwrite_existing=overwrite_existing,
-                    gpu_engine_dir=gpu_engine_dir,
                 )
             except ExportCancelledError:
                 raise
@@ -4311,16 +4386,19 @@ def _export_selected_chats_impl(
                     skipped_empty += 1
                 else:
                     added_n = int(res.get("added_message_count", res.get("message_count", 0)) or 0)
+                    msg_n = int(res.get("message_count") or 0)
                     entry.update({
                         "status": "exported",
                         "name": res.get("chat_name") or disp_name,
                         "added_message_count": added_n,
-                        "message_count": int(res.get("message_count") or 0),
+                        "message_count": msg_n,
                         "output_dir": res.get("output_dir"),
+                        "json": res.get("json"),
                         "media_stats": res.get("media_stats"),
                     })
                     exported += 1
                     total_added_messages += added_n
+                    total_messages += msg_n
             results.append(entry)
     finally:
         for k, val in list(index_cache.items()):
@@ -4342,6 +4420,7 @@ def _export_selected_chats_impl(
         "skipped_empty": skipped_empty,
         "failed": failed,
         "total_added_messages": total_added_messages,
+        "total_messages": total_messages,
         "output_dir": str(out_root.resolve()),
         "chats": results,
     }
@@ -4357,6 +4436,8 @@ def export_selected_chats(
     export_videos=True,
     transcribe_voices=True,
     db_dir=None,
+    start_date=None,
+    end_date=None,
     incremental=True,
     asr_model: str | None = None,
     asr_hotwords: str = "",
@@ -4369,6 +4450,7 @@ def export_selected_chats(
     gpu_engine_dir: str | None = None,
 ) -> dict:
     """Export incremental updates for multiple user-selected chats sharing DB & GPU engine."""
+    parse_date_range(start_date, end_date)
     stale_report = clear_current_sensitive_cache()
     if progress and stale_report.get("removed"):
         progress(
@@ -4393,6 +4475,8 @@ def export_selected_chats(
                 transcribe_voices=transcribe_voices,
                 db_dir=db_dir,
                 workdir=str(workdir),
+                start_date=start_date,
+                end_date=end_date,
                 incremental=incremental,
                 asr_model=asr_model,
                 asr_hotwords=asr_hotwords,

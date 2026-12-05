@@ -6,6 +6,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -27,6 +28,7 @@ from exporter_core import (
     clear_sensitive_cache,
     export_all_chats,
     export_chat,
+    export_selected_chats,
     install_local_asr_model,
     install_rust_silk,
     list_available_chats,
@@ -35,9 +37,13 @@ from exporter_core import (
     rust_silk_status,
 )
 from preview import open_chat_preview
+from app_log_ui import EventLogDialog
 from app_range_ui import ExportScopePanel
 from app_schedule_ui import ScheduleDialog
+from event_log import append_event, event_log_dir, read_events, summarize_events
 from scheduler import (
+    describe_schedule_triggers,
+    format_schedule_button_label,
     format_schedule_run_lines,
     load_schedule,
     read_recent_schedule_runs,
@@ -46,6 +52,13 @@ from scheduler import (
     schedule_log_path,
 )
 from wechat_data_dirs import choose_wechat_data_dir
+from window_utils import (
+    capture_window_bounds,
+    clamp_tooltip_position,
+    format_tk_geometry,
+    place_child_window,
+    place_main_window,
+)
 
 APP_TITLE = "微信聊天导出给大模型"
 WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe"}
@@ -90,7 +103,6 @@ class _ToolTip:
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
         win = tk.Toplevel(self.widget)
         win.wm_overrideredirect(True)
-        win.wm_geometry(f"+{x}+{y}")
         label = tk.Label(
             win,
             text=self.text,
@@ -105,6 +117,16 @@ class _ToolTip:
             font=("Microsoft YaHei UI", 9),
         )
         label.pack()
+        win.update_idletasks()
+        cx, cy = clamp_tooltip_position(
+            x,
+            y,
+            win.winfo_reqwidth(),
+            win.winfo_reqheight(),
+            anchor_x=self.widget.winfo_rootx(),
+            anchor_y=self.widget.winfo_rooty(),
+        )
+        win.wm_geometry(format_tk_geometry(win.winfo_reqwidth(), win.winfo_reqheight(), cx, cy))
         self._tip_win = win
 
     def _hide(self, _event=None):
@@ -140,19 +162,27 @@ def is_wechat_running() -> bool:
 
 
 class _ChatPickerDialog(tk.Toplevel):
-    """Searchable modal dialog for choosing a reliable local private/group chat."""
+    """Searchable multi-select modal dialog for choosing local private/group chats."""
 
-    def __init__(self, parent, chats: list[dict]):
+    def __init__(self, parent, chats: list[dict], existing_keys: set[tuple[str, str]] | None = None):
         super().__init__(parent)
-        self.title("选择微信会话")
-        self.geometry("680x480")
-        self.minsize(540, 380)
+        self.withdraw()
+        self.title("选择微信会话（支持多选）")
+        self.minsize(580, 400)
         self.transient(parent)
-        self.grab_set()
 
-        self.all_chats = chats
-        self.filtered_chats = list(chats)
+        self.all_chats = list(chats)
+        self.filtered_indices: list[int] = []
         self.selected = None
+        self.selected_list: list[dict] = []
+        self._checked: set[int] = set()
+
+        existing = existing_keys or set()
+        for idx, c in enumerate(self.all_chats):
+            uname = str(c.get("username") or "").strip()
+            name = str(c.get("name") or "").strip()
+            if (uname and ("u", uname) in existing) or (name and ("n", name) in existing):
+                self._checked.add(idx)
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -164,29 +194,36 @@ class _ChatPickerDialog(tk.Toplevel):
         self.query_var = tk.StringVar()
         self.query_var.trace_add("write", lambda *_: self._refresh_filter())
         search_entry = ttk.Entry(search_row, textvariable=self.query_var)
-        search_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        search_entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
+        ttk.Button(search_row, text="全选当前", command=self._select_filtered).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(search_row, text="清空当前", command=self._clear_filtered).grid(row=0, column=3)
 
         body = ttk.Frame(self, padding=(12, 0, 12, 8))
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
 
-        cols = ("name", "kind", "last_time", "username")
+        cols = ("checked", "name", "kind", "last_time", "username")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("checked", text="选中")
         self.tree.heading("name", text="会话名称")
         self.tree.heading("kind", text="类型")
         self.tree.heading("last_time", text="最近消息")
         self.tree.heading("username", text="微信 ID")
-        self.tree.column("name", width=230, anchor="w")
-        self.tree.column("kind", width=70, anchor="center")
-        self.tree.column("last_time", width=155, anchor="center")
+        self.tree.column("checked", width=52, anchor="center", stretch=False)
+        self.tree.column("name", width=220, anchor="w")
+        self.tree.column("kind", width=64, anchor="center", stretch=False)
+        self.tree.column("last_time", width=150, anchor="center", stretch=False)
         self.tree.column("username", width=180, anchor="w")
 
         vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
-        self.tree.bind("<Double-1>", lambda _e: self._confirm())
+        self.tree.bind("<ButtonRelease-1>", self._on_click_row)
+        self.tree.bind("<space>", self._toggle_focused)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<Return>", lambda _e: self._confirm())
 
         btns = ttk.Frame(self, padding=(12, 4, 12, 12))
         btns.grid(row=2, column=0, sticky="ew")
@@ -194,47 +231,111 @@ class _ChatPickerDialog(tk.Toplevel):
         self.count_lbl = ttk.Label(btns, text="", foreground="#6b7280")
         self.count_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(btns, text="取消", command=self.destroy).grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(btns, text="确定", command=self._confirm).grid(row=0, column=2)
+        ttk.Button(btns, text="确定选择", command=self._confirm).grid(row=0, column=2)
 
         self._refresh_filter()
+        place_child_window(
+            self,
+            parent,
+            width=720,
+            height=500,
+            min_size=(580, 400),
+            modal=True,
+        )
         search_entry.focus_set()
+
+    def _update_count_label(self):
+        self.count_lbl.configure(
+            text=f"显示 {len(self.filtered_indices)}/{len(self.all_chats)} 个会话 ｜ 已勾选 {len(self._checked)} 项（点击行可多选，双击选单个）"
+        )
 
     def _refresh_filter(self):
         q = self.query_var.get().strip().casefold()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
-        if q:
-            self.filtered_chats = [
-                c for c in self.all_chats
-                if q in str(c.get("name") or "").casefold()
-                or q in str(c.get("username") or "").casefold()
-            ]
-        else:
-            self.filtered_chats = list(self.all_chats)
+        self.filtered_indices.clear()
 
-        for idx, c in enumerate(self.filtered_chats):
+        for idx, c in enumerate(self.all_chats):
+            name = str(c.get("name") or "")
+            uname = str(c.get("username") or "")
             kind = "群聊" if c.get("is_group") else "私聊"
+            if q and (
+                q not in name.casefold()
+                and q not in uname.casefold()
+                and q not in kind.casefold()
+            ):
+                continue
+            self.filtered_indices.append(idx)
+            mark = "√" if idx in self._checked else ""
             self.tree.insert(
                 "",
                 "end",
                 iid=str(idx),
                 values=(
-                    c.get("name") or c.get("username"),
+                    mark,
+                    name or uname,
                     kind,
                     c.get("last_time_text") or "—",
-                    c.get("username") or "",
+                    uname,
                 ),
             )
-        self.count_lbl.configure(text=f"共 {len(self.filtered_chats)}/{len(self.all_chats)} 个会话")
+        self._update_count_label()
+
+    def _toggle_idx(self, idx: int):
+        if idx in self._checked:
+            self._checked.remove(idx)
+        else:
+            self._checked.add(idx)
+        mark = "√" if idx in self._checked else ""
+        vals = list(self.tree.item(str(idx), "values"))
+        if vals:
+            vals[0] = mark
+            self.tree.item(str(idx), values=vals)
+        self._update_count_label()
+
+    def _on_click_row(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        self._toggle_idx(int(row_id))
+
+    def _toggle_focused(self, _event=None):
+        sel = self.tree.selection()
+        if sel:
+            self._toggle_idx(int(sel[0]))
+
+    def _on_double_click(self, event=None):
+        row_id = self.tree.identify_row(event.y) if event is not None else None
+        if not row_id:
+            sel = self.tree.selection()
+            row_id = sel[0] if sel else None
+        if not row_id:
+            return
+        idx = int(row_id)
+        if not self._checked:
+            self._checked.add(idx)
+        self._confirm()
+
+    def _select_filtered(self):
+        self._checked.update(self.filtered_indices)
+        self._refresh_filter()
+
+    def _clear_filtered(self):
+        for idx in self.filtered_indices:
+            self._checked.discard(idx)
+        self._refresh_filter()
 
     def _confirm(self):
-        sel = self.tree.selection()
-        if not sel:
+        indices = sorted(self._checked)
+        if not indices:
+            sel = self.tree.selection()
+            if sel:
+                indices = [int(sel[0])]
+        if not indices:
             return
-        idx = int(sel[0])
-        if 0 <= idx < len(self.filtered_chats):
-            self.selected = self.filtered_chats[idx]
-            self.destroy()
+        self.selected_list = [self.all_chats[i] for i in indices if 0 <= i < len(self.all_chats)]
+        self.selected = self.selected_list[0] if len(self.selected_list) == 1 else None
+        self.destroy()
 
 
 class _ExportHistoryDialog(tk.Toplevel):
@@ -242,11 +343,10 @@ class _ExportHistoryDialog(tk.Toplevel):
 
     def __init__(self, parent, records: list[dict], on_preview, on_open_path):
         super().__init__(parent)
+        self.withdraw()
         self.title("历史导出记录")
-        self.geometry("920x500")
         self.minsize(740, 380)
         self.transient(parent)
-        self.grab_set()
 
         self.all_records = records
         self.filtered: list[dict] = list(records)
@@ -306,6 +406,14 @@ class _ExportHistoryDialog(tk.Toplevel):
         self._refresh()
         if self.filtered:
             self.tree.selection_set("0")
+        place_child_window(
+            self,
+            parent,
+            width=920,
+            height=500,
+            min_size=(740, 380),
+            modal=True,
+        )
         q_entry.focus_set()
 
     def _refresh(self):
@@ -390,8 +498,8 @@ class _ExportHistoryDialog(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.withdraw()
         self.title(APP_TITLE)
-        self.geometry("960x880")
         self.minsize(860, 760)
 
         try:
@@ -406,6 +514,7 @@ class App(tk.Tk):
         self.last_result = None
         self.pending_all = False
         self.selected_contact = None
+        self.selected_contacts: list[dict] = []
         self._suppress_name_reset = False
         self.cancel_event = None
         self._settings = load_settings()
@@ -459,6 +568,10 @@ class App(tk.Tk):
             command=self.open_chat_picker,
         )
         self.pick_chat_btn.grid(row=0, column=2, padx=(0, 6))
+        _ToolTip(
+            self.pick_chat_btn,
+            "打开微信会话列表，可单选或多选多个好友/群聊，一起导出或一键加入定时自动导出。",
+        )
 
         self.history_btn = ttk.Button(
             row,
@@ -475,7 +588,7 @@ class App(tk.Tk):
         self.export_btn.grid(row=0, column=4)
         _ToolTip(
             self.export_btn,
-            "只导出左侧选中的这 1 位好友或群聊，时间范围由下方「导出范围」决定。",
+            "导出左侧输入或选中的好友/群聊（支持在「选择会话…」里多选多个会话一起导出），时间范围由下方「导出范围」决定。",
         )
 
         self.export_all_btn = ttk.Button(
@@ -687,7 +800,38 @@ class App(tk.Tk):
         status_wrap = ttk.Frame(pad)
         status_wrap.grid(row=14, column=0, sticky="nsew")
         status_wrap.grid_columnconfigure(0, weight=1)
-        status_wrap.grid_rowconfigure(0, weight=1)
+        status_wrap.grid_rowconfigure(1, weight=1)
+
+        health_bar = ttk.Frame(status_wrap)
+        health_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        health_bar.grid_columnconfigure(0, weight=1)
+
+        self.daily_health_lbl = tk.Label(
+            health_bar,
+            text="● 今日：正在读取持久化运行日志…",
+            anchor="w",
+            justify="left",
+            wraplength=760,
+            fg="#374151",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.daily_health_lbl.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        health_bar.bind(
+            "<Configure>",
+            lambda e: self.daily_health_lbl.configure(wraplength=max(320, e.width - 140)),
+            add="+",
+        )
+
+        self.event_log_btn = ttk.Button(
+            health_bar,
+            text="运行历史日志…",
+            command=self.open_event_log_dialog,
+        )
+        self.event_log_btn.grid(row=0, column=1, sticky="e")
+        _ToolTip(
+            self.event_log_btn,
+            "查看按月持久化保存的运行历史记录（每2小时/每日定时导出结果、新增条数、手动导出与失败告警，不会随重启清空）。",
+        )
 
         self.status = tk.Text(
             status_wrap,
@@ -697,8 +841,8 @@ class App(tk.Tk):
         )
         status_scroll = ttk.Scrollbar(status_wrap, orient="vertical", command=self.status.yview)
         self.status.configure(yscrollcommand=status_scroll.set)
-        self.status.grid(row=0, column=0, sticky="nsew")
-        status_scroll.grid(row=0, column=1, sticky="ns")
+        self.status.grid(row=1, column=0, sticky="nsew")
+        status_scroll.grid(row=1, column=1, sticky="ns")
 
         bottom = ttk.Frame(pad)
         bottom.grid(row=15, column=0, sticky="ew", pady=(10, 0))
@@ -738,7 +882,7 @@ class App(tk.Tk):
         self.schedule_btn.pack(side="left")
         _ToolTip(
             self.schedule_btn,
-            "设置每天固定时间自动增量导出指定好友和群聊（通过 Windows 计划任务后台运行，关掉窗口也能跑）。",
+            "设置每日固定时间或按间隔频率（每 1/2/3/4/6/8/12 小时，可独立开关）后台静默增量导出指定好友和群聊。",
         )
 
         self.cancel_btn = ttk.Button(
@@ -803,6 +947,21 @@ class App(tk.Tk):
                 "检测到敏感临时缓存残留，但自动清理失败。"
                 "可在确认没有导出任务运行后使用‘清除敏感缓存’重试。"
             )
+        if removed or failed:
+            self._record_event(
+                category="cache_cleanup",
+                action="startup_auto_cleanup",
+                status="warning" if failed else "ok",
+                summary=(
+                    f"启动自动清理敏感缓存：清理 {len(removed)} 项，失败 {len(failed)} 项"
+                    if failed
+                    else f"启动自动清理上次遗留敏感临时缓存 {len(removed)} 项"
+                ),
+                metrics={"removed_count": len(removed), "failed_count": len(failed)},
+                error="; ".join(
+                    f"{x.get('path')}: {x.get('error')}" for x in failed[:5]
+                ) if failed else "",
+            )
 
         self._recent_chats = list(self._settings.get("recent_chats") or [])
         self._history_records: list[dict] = []
@@ -810,15 +969,27 @@ class App(tk.Tk):
         self._recent_by_name: dict[str, dict] = {}
         self._history_refresh_job = None
         self._seen_schedule_keys: set[tuple[str, str, str]] = set()
-        self._schedule_files_sig: tuple[int, int] | None = None
+        self._schedule_files_sig: tuple[int, int, int] | None = None
         self._schedule_test_running: bool = False
+        self._export_started_at: float | None = None
+        self._export_context: dict = {}
 
+        self._install_exception_logging()
         self._sync_asr_controls()
         self._refresh_schedule_button()
         self._load_initial_schedule_logs()
+        self._refresh_daily_health_banner()
         self._refresh_history_and_combo()
         self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        saved_main_bounds = (self._settings.get("window_bounds") or {}).get("main")
+        place_main_window(
+            self,
+            default_width=960,
+            default_height=880,
+            saved_bounds=saved_main_bounds,
+            min_size=(860, 760),
+        )
         self.entry.focus_set()
         self.after(100, self.poll_queue)
         self.after(5000, self._poll_wechat_status)
@@ -920,7 +1091,64 @@ class App(tk.Tk):
         self.entry.configure(values=combo_values)
         self._update_current_history_banner()
 
+    def _set_selected_contacts(self, contacts: list[dict]):
+        deduped: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for raw in contacts or []:
+            if not isinstance(raw, dict):
+                continue
+            uname = str(raw.get("username") or "").strip()
+            name = str(raw.get("name") or uname).strip()
+            if not name and not uname:
+                continue
+            key = ("u", uname) if uname else ("n", name.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append({
+                "name": name or uname,
+                "username": uname,
+                "is_group": bool(raw.get("is_group")) or uname.endswith("@chatroom"),
+            })
+
+        self.selected_contacts = deduped
+        if not deduped:
+            self.selected_contact = None
+            self.export_btn.configure(text="导出当前会话")
+        elif len(deduped) == 1:
+            self.selected_contact = deduped[0]
+            self.export_btn.configure(text="导出当前会话")
+            self._suppress_name_reset = True
+            try:
+                self.name_var.set(deduped[0]["name"])
+            finally:
+                self._suppress_name_reset = False
+        else:
+            self.selected_contact = None
+            preview_names = "、".join(c["name"] for c in deduped[:3])
+            suffix = "等" if len(deduped) > 3 else ""
+            self.export_btn.configure(text=f"导出选中会话 ({len(deduped)})")
+            self._suppress_name_reset = True
+            try:
+                self.name_var.set(f"{preview_names}{suffix}（共 {len(deduped)} 个会话）")
+            finally:
+                self._suppress_name_reset = False
+        self._update_current_history_banner()
+
     def _update_current_history_banner(self):
+        if len(self.selected_contacts) > 1:
+            names = "、".join(c["name"] for c in self.selected_contacts[:4])
+            more = " 等" if len(self.selected_contacts) > 4 else ""
+            self.history_status_label.configure(
+                text=f"已多选 {len(self.selected_contacts)} 个会话：{names}{more}（点「导出选中会话」一起导出，或在「定时自动导出…」一键加入定时）",
+                foreground="#1d4ed8",
+            )
+            self.scope_panel.set_incremental_hint(None)
+            ai_state = "disabled"
+            self.open_ai_btn.configure(state=ai_state)
+            self.copy_ai_btn.configure(state=ai_state)
+            return
+
         name = self.name_var.get().strip()
         if not name:
             self.history_status_label.configure(
@@ -955,17 +1183,25 @@ class App(tk.Tk):
         recent = self._recent_by_name.get(key)
         if recent and recent.get("username"):
             self.selected_contact = dict(recent)
+            self.selected_contacts = [dict(recent)]
         elif rec and rec.get("username"):
-            self.selected_contact = {
+            item = {
                 "name": rec.get("chat_name") or name,
                 "username": rec["username"],
                 "is_group": bool(rec.get("is_group")),
             }
+            self.selected_contact = item
+            self.selected_contacts = [dict(item)]
+        else:
+            self.selected_contacts = []
+        self.export_btn.configure(text="导出当前会话")
         self._update_current_history_banner()
 
     def _on_name_edited(self, *_args):
         if not self._suppress_name_reset:
             self.selected_contact = None
+            self.selected_contacts = []
+            self.export_btn.configure(text="导出当前会话")
         self._update_current_history_banner()
 
     def _remember_chat(self, name: str, username: str = "", is_group: bool = False):
@@ -979,10 +1215,15 @@ class App(tk.Tk):
 
     def _save_current_settings(self):
         try:
+            bounds = dict(self._settings.get("window_bounds") or {})
+            main_b = capture_window_bounds(self)
+            if main_b is not None:
+                bounds["main"] = main_b
+            self._settings["window_bounds"] = bounds
             save_settings({
                 "out_dir": self.out_var.get().strip(),
                 "db_dir": self.db_dir_var.get().strip(),
-                "last_chat_name": self.name_var.get().strip(),
+                "last_chat_name": "" if len(self.selected_contacts) > 1 else self.name_var.get().strip(),
                 "images": self.images_var.get(),
                 "files": self.files_var.get(),
                 "voices": self.voices_var.get(),
@@ -996,6 +1237,7 @@ class App(tk.Tk):
                 "split_chars": self._selected_split_chars(),
                 "overwrite_existing": self.overwrite_var.get(),
                 "recent_chats": self._recent_chats,
+                "window_bounds": bounds,
             })
         except Exception:
             pass
@@ -1072,13 +1314,17 @@ class App(tk.Tk):
             finally:
                 self._suppress_name_reset = False
             if rec.get("username"):
-                self.selected_contact = {
+                item = {
                     "name": cname,
                     "username": rec["username"],
                     "is_group": bool(rec.get("is_group")),
                 }
+                self.selected_contact = item
+                self.selected_contacts = [dict(item)]
             else:
                 self.selected_contact = None
+                self.selected_contacts = []
+            self.export_btn.configure(text="导出当前会话")
             self.scope_panel.mode_var.set("incremental")
             self.scope_panel._sync_state()
             self._remember_chat(cname, rec.get("username") or "", bool(rec.get("is_group")))
@@ -1088,8 +1334,10 @@ class App(tk.Tk):
     def show_feature_help(self):
         messagebox.showinfo(
             "功能说明",
-            "1. 好友快速选择 & 导出记录：\n"
-            "   「好友/群聊」下拉箭头里会自动记住你选过/导过的好友；点「导出记录…」可查看每个人已导出的条数、日期并一键续导新增。\n\n"
+            "1. 好友快速选择、多选与导出记录：\n"
+            "   点「选择会话…」支持勾选多个好友/群聊一起导出，也可在「定时自动导出…」里一键加入定时；「导出记录…」可查看历史导出并续导新增。\n\n"
+            "2. 双模式定时自动导出：\n"
+            "   支持「每日固定时间」与「按频率间隔（每 1/2/3/4/6/8/12 小时）」独立开关；消息库无变化时自动快速跳过并折叠空转日志。\n\n"
             "2. 仅导出新增（增量）：\n"
             "   只抓取上次之后的新消息及附件，直接追加更新到原来的 chat_full_for_llm.* 文件里，不再新建 delta_* 子文件夹；界面会预估本次日期范围。\n\n"
             "3. 专有词纠错（仅 Qwen3-ASR 支持）：\n"
@@ -1129,12 +1377,7 @@ class App(tk.Tk):
     def _refresh_schedule_button(self):
         try:
             cfg = load_schedule()
-            if cfg.get("enabled") and cfg.get("chats"):
-                self.schedule_btn.configure(text=f"定时导出（开 {cfg.get('time', '22:00')}）")
-            elif cfg.get("enabled"):
-                self.schedule_btn.configure(text="定时导出（未选会话）")
-            else:
-                self.schedule_btn.configure(text="定时自动导出…")
+            self.schedule_btn.configure(text=format_schedule_button_label(cfg))
         except Exception:
             pass
 
@@ -1147,13 +1390,95 @@ class App(tk.Tk):
         )
 
     @staticmethod
-    def _current_schedule_files_sig() -> tuple[int, int]:
+    def _current_schedule_files_sig() -> tuple[int, int, int]:
         def _mtime_ns(p: Path) -> int:
             try:
                 return p.stat().st_mtime_ns if p.is_file() else 0
             except OSError:
                 return 0
-        return (_mtime_ns(schedule_config_path()), _mtime_ns(schedule_log_path()))
+        latest_hist = 0
+        try:
+            hdir = event_log_dir()
+            if hdir.is_dir():
+                for hp in hdir.glob("events-*.jsonl"):
+                    latest_hist = max(latest_hist, _mtime_ns(hp))
+        except OSError:
+            pass
+        return (_mtime_ns(schedule_config_path()), _mtime_ns(schedule_log_path()), latest_hist)
+
+    def _record_event(self, **kwargs):
+        try:
+            append_event(**kwargs)
+            self._refresh_daily_health_banner()
+        except Exception:
+            pass
+
+    def _refresh_daily_health_banner(self):
+        try:
+            recent = read_events(days=2)
+            info = summarize_events(recent)
+            self.daily_health_lbl.configure(
+                text=info["headline"],
+                fg="#b91c1c" if info["has_alert"] else ("#15803d" if (info["scheduled_total"] or info["manual_total"]) else "#374151"),
+            )
+        except Exception:
+            pass
+
+    def open_event_log_dialog(self):
+        dlg = EventLogDialog(self)
+        self.wait_window(dlg)
+        self._refresh_daily_health_banner()
+
+    def _install_exception_logging(self):
+        orig_tk_handler = self.report_callback_exception
+        orig_sys_hook = sys.excepthook
+        orig_thread_hook = getattr(threading, "excepthook", None)
+
+        def _tk_exc(exc, val, tb):
+            try:
+                append_event(
+                    category="app_error",
+                    action="ui_callback",
+                    source="gui",
+                    status="error",
+                    summary=f"界面操作未捕获异常：{type(val).__name__}: {val}",
+                    error=f"{type(val).__name__}: {val}",
+                )
+            except Exception:
+                pass
+            orig_tk_handler(exc, val, tb)
+
+        def _sys_exc(exc, val, tb):
+            try:
+                append_event(
+                    category="app_error",
+                    action="unhandled_exception",
+                    source="gui",
+                    status="error",
+                    summary=f"程序未捕获异常：{type(val).__name__}: {val}",
+                    error=f"{type(val).__name__}: {val}",
+                )
+            except Exception:
+                pass
+            orig_sys_hook(exc, val, tb)
+
+        self.report_callback_exception = _tk_exc
+        sys.excepthook = _sys_exc
+        if orig_thread_hook is not None:
+            def _thread_exc(args):
+                try:
+                    append_event(
+                        category="app_error",
+                        action="thread_exception",
+                        source="gui",
+                        status="error",
+                        summary=f"后台线程未捕获异常：{type(args.exc_value).__name__}: {args.exc_value}",
+                        error=f"{type(args.exc_value).__name__}: {args.exc_value}",
+                    )
+                except Exception:
+                    pass
+                orig_thread_hook(args)
+            threading.excepthook = _thread_exc
 
     def _load_initial_schedule_logs(self):
         try:
@@ -1165,14 +1490,15 @@ class App(tk.Tk):
             time_str = str(cfg.get("time") or "22:00")
 
             if enabled:
+                desc = describe_schedule_triggers(cfg)
                 if runs:
                     self.log(
-                        f"[定时导出] 已开启：每天 {time_str} 自动增量导出 {target_cnt} 个会话"
+                        f"[定时导出] 已开启（{desc}）：自动增量导出 {target_cnt} 个会话"
                         f"（最近 {len(runs)} 条运行记录）："
                     )
                 else:
                     self.log(
-                        f"[定时导出] 已开启：每天 {time_str} 自动增量导出 {target_cnt} 个会话，尚无运行记录。"
+                        f"[定时导出] 已开启（{desc}）：自动增量导出 {target_cnt} 个会话，尚无运行记录。"
                     )
             elif runs:
                 self.log(f"[定时导出] 当前未开启，最近 {len(runs)} 条历史定时记录：")
@@ -1198,6 +1524,7 @@ class App(tk.Tk):
             self._mark_schedule_logs_seen()
             self._refresh_schedule_button()
             self._refresh_history_and_combo()
+            self._refresh_daily_health_banner()
 
     def _poll_schedule_logs(self):
         if self._schedule_test_running:
@@ -1207,6 +1534,7 @@ class App(tk.Tk):
             if sig == self._schedule_files_sig:
                 return
             self._schedule_files_sig = sig
+            self._refresh_daily_health_banner()
             runs = read_recent_schedule_runs(max_runs=10)
             new_entries = []
             for entry in runs:
@@ -1229,6 +1557,7 @@ class App(tk.Tk):
             self,
             db_dir_getter=lambda: self.db_dir_var.get(),
             current_contact_getter=lambda: self.selected_contact,
+            current_contacts_getter=lambda: list(self.selected_contacts),
             current_name_getter=lambda: self.name_var.get(),
             log_fn=self.log,
             on_saved=self._refresh_schedule_button,
@@ -1236,6 +1565,7 @@ class App(tk.Tk):
         )
         self.wait_window(dlg)
         self._refresh_schedule_button()
+        self._refresh_daily_health_banner()
 
     def cancel_export(self):
         if self.cancel_event is not None and not self.cancel_event.is_set():
@@ -1261,11 +1591,32 @@ class App(tk.Tk):
                 split_chars=self._selected_split_chars(),
             )
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"合并失败：\n\n{exc}")
+            self._record_event(
+                category="merge_export",
+                action="merge_dir",
+                source="gui",
+                status="error",
+                summary=f"合并历史与增量失败：{Path(folder).name}",
+                output_dir=str(folder),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            messagebox.showerror(APP_TITLE, f"合并失败：\n\n{exc}", parent=self)
             return
         self.last_output = res["output_dir"]
         self.open_btn.configure(state="normal")
         self.log(f"合并完成：{res['source_count']} 个批次 -> {res['message_count']} 条消息")
+        self._record_event(
+            category="merge_export",
+            action="merge_dir",
+            source="gui",
+            status="ok",
+            summary=f"合并完成：{res['chat_name']}（{res['source_count']} 批次 -> {res['message_count']} 条消息）",
+            metrics={
+                "source_batches": int(res.get("source_count") or 0),
+                "total_messages": int(res.get("message_count") or 0),
+            },
+            output_dir=str(res.get("output_dir") or folder),
+        )
         messagebox.showinfo(
             APP_TITLE,
             f"合并完成。\n\n"
@@ -1273,6 +1624,7 @@ class App(tk.Tk):
             f"来源批次：{res['source_count']}\n"
             f"去重后消息数：{res['message_count']}\n\n"
             f"已生成 chat_merged_for_llm.* 与精简版。",
+            parent=self,
         )
 
     def clear_sensitive_cache_ui(self):
@@ -1285,6 +1637,7 @@ class App(tk.Tk):
             "这不会删除微信原始聊天数据库，也不会删除已经导出的聊天结果。\n\n"
             "如果还有其他程序正在使用 wechatauto-replica，请先关闭它们。\n\n"
             "确定继续吗？",
+            parent=self,
         )
         if not confirmed:
             return
@@ -1328,7 +1681,8 @@ class App(tk.Tk):
 
     def choose_out(self):
         path = filedialog.askdirectory(
-            initialdir=self.out_var.get() or str(app_dir())
+            parent=self,
+            initialdir=self.out_var.get() or str(app_dir()),
         )
         if path:
             self.out_var.set(path)
@@ -1349,6 +1703,7 @@ class App(tk.Tk):
             APP_TITLE,
             "未检测到正在运行的 Windows 微信。\n\n"
             "请先启动并登录微信，保持微信在后台运行，然后重新开始导出。",
+            parent=self,
         )
 
     def _check_media_ready(self, transcribe_voices):
@@ -1363,6 +1718,7 @@ class App(tk.Tk):
                     "程序会从 rust-silk 官方 GitHub Release 下载固定的 v0.1.3，"
                     "并在安装前校验 SHA-256。\n\n"
                     "现在下载并安装吗？",
+                    parent=self,
                 )
                 if install_now:
                     self._set_export_buttons("disabled")
@@ -1378,6 +1734,7 @@ class App(tk.Tk):
                         APP_TITLE,
                         "未安装 rust-silk，无法把 SILK 转成 WAV，"
                         "因此不能继续本地语音转文字。",
+                        parent=self,
                     )
                     return False
 
@@ -1392,8 +1749,17 @@ class App(tk.Tk):
                         APP_TITLE,
                         f"外接 GPU 引擎暂未就绪：\n{reason}\n\n"
                         "是否改用内置 CPU 版「Qwen3-ASR 0.6B」继续本次导出？",
+                        parent=self,
                     )
                     if fallback:
+                        self._record_event(
+                            category="asr_event",
+                            action="gpu_fallback_cpu",
+                            source="gui",
+                            status="warning",
+                            summary="外接 GPU 语音引擎未就绪，已切换为内置 CPU 版 Qwen3-ASR 0.6B",
+                            error=str(reason),
+                        )
                         self.asr_model_label_var.set(ASR_MODELS["qwen3_asr"]["display_name"])
                         self._sync_asr_controls()
                         asr_model = "qwen3_asr"
@@ -1410,6 +1776,7 @@ class App(tk.Tk):
                         "如果你使用的是 GitHub 发布的 Windows 版，请重新下载最新构建；"
                         "如果从源码运行，请先安装 requirements.txt。\n\n"
                         f"详细信息：{reason}",
+                        parent=self,
                     )
                     return False
 
@@ -1419,6 +1786,7 @@ class App(tk.Tk):
                     f"需要从 sherpa-onnx 官方 GitHub Release 下载 {spec['size_hint']} 的模型。\n"
                     "模型只下载一次，之后识别在本机完成，不上传聊天语音。\n\n"
                     "现在下载并安装吗？",
+                    parent=self,
                 )
                 if install_now:
                     self._set_export_buttons("disabled")
@@ -1432,8 +1800,10 @@ class App(tk.Tk):
                 return False
         return True
 
-    def _begin_export(self):
+    def _begin_export(self, *, kind: str = "single", target: str = "", mode: str = "full"):
         self._save_current_settings()
+        self._export_started_at = time.monotonic()
+        self._export_context = {"kind": kind, "target": target, "mode": mode}
         self.cancel_event = threading.Event()
         self._set_export_buttons("disabled")
         self.pick_chat_btn.configure(state="disabled")
@@ -1457,14 +1827,15 @@ class App(tk.Tk):
         self._update_current_history_banner()
 
     def start_export(self):
+        multi_targets = list(self.selected_contacts) if len(self.selected_contacts) > 1 else []
         name = self.name_var.get().strip()
-        if not name and self.selected_contact is None:
-            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名，或点击“选择会话…”。")
+        if not multi_targets and not name and self.selected_contact is None:
+            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名，或点击“选择会话…”。", parent=self)
             return
 
         scope_error = self.scope_panel.validate()
         if scope_error:
-            messagebox.showwarning(APP_TITLE, scope_error)
+            messagebox.showwarning(APP_TITLE, scope_error, parent=self)
             return
 
         if not is_wechat_running():
@@ -1480,9 +1851,41 @@ class App(tk.Tk):
             return
 
         start_date, end_date, incremental = self.scope_panel.get_options()
+        mode_name = "incremental" if incremental else ("range" if (start_date or end_date) else "full")
+        if multi_targets:
+            self._begin_export(kind="selected", target=f"{len(multi_targets)}个会话", mode=mode_name)
+            self.log(f"开始批量导出选中的 {len(multi_targets)} 个会话…")
+            thread = threading.Thread(
+                target=self.worker_selected,
+                args=(
+                    multi_targets,
+                    self.out_var.get().strip() or str(app_dir() / "exports"),
+                    self.images_var.get(),
+                    self.files_var.get(),
+                    self.voices_var.get(),
+                    self.videos_var.get(),
+                    transcribe_voices,
+                    self.db_dir_var.get().strip() or None,
+                    start_date,
+                    end_date,
+                    incremental,
+                    self._selected_asr_model_id(),
+                    self.hotwords_var.get().strip(),
+                    self.retranscribe_var.get(),
+                    self.llm_compact_var.get(),
+                    self._selected_split_chars(),
+                    self.cancel_event,
+                    self.overwrite_var.get(),
+                ),
+                daemon=True,
+            )
+            thread.start()
+            return
+
         contact = self.selected_contact
-        self._begin_export()
-        self.log(f"开始导出：{name or (contact or {}).get('name', '')}")
+        target_label = name or (contact or {}).get("name", "")
+        self._begin_export(kind="single", target=target_label, mode=mode_name)
+        self.log(f"开始导出：{target_label}")
 
         thread = threading.Thread(
             target=self.worker,
@@ -1514,7 +1917,7 @@ class App(tk.Tk):
     def start_export_all(self):
         scope_error = self.scope_panel.validate()
         if scope_error:
-            messagebox.showwarning(APP_TITLE, scope_error)
+            messagebox.showwarning(APP_TITLE, scope_error, parent=self)
             return
 
         if not is_wechat_running():
@@ -1530,6 +1933,7 @@ class App(tk.Tk):
             "· 勾选图片、文件、语音或视频时可能占用大量磁盘空间；\n"
             "· 如需先小范围试跑，可用命令行 --all --limit 20。\n\n"
             "确定开始吗？",
+            parent=self,
         ):
             return
 
@@ -1542,7 +1946,8 @@ class App(tk.Tk):
             return
 
         start_date, end_date, incremental = self.scope_panel.get_options()
-        self._begin_export()
+        mode_name = "incremental" if incremental else ("range" if (start_date or end_date) else "full")
+        self._begin_export(kind="all", target="全部会话", mode=mode_name)
         self.log("开始导出全部聊天…")
         thread = threading.Thread(
             target=self.worker_all,
@@ -1641,6 +2046,57 @@ class App(tk.Tk):
         except Exception as e:
             self.q.put(("error", f"{type(e).__name__}: {e}"))
 
+    def worker_selected(
+        self,
+        targets,
+        outdir,
+        export_images,
+        export_files,
+        export_voices,
+        export_videos,
+        transcribe_voices,
+        db_dir,
+        start_date=None,
+        end_date=None,
+        incremental=False,
+        asr_model=None,
+        asr_hotwords="",
+        retranscribe=False,
+        llm_compact=False,
+        split_chars=0,
+        cancel_event=None,
+        overwrite_existing=True,
+    ):
+        try:
+            result = export_selected_chats(
+                targets,
+                out_root=outdir,
+                progress=lambda m: self.q.put(("log", m)),
+                export_images=export_images,
+                export_files=export_files,
+                export_voices=export_voices,
+                export_videos=export_videos,
+                transcribe_voices=transcribe_voices,
+                db_dir=db_dir,
+                start_date=start_date,
+                end_date=end_date,
+                incremental=incremental,
+                asr_model=asr_model,
+                asr_hotwords=asr_hotwords,
+                retranscribe=retranscribe,
+                llm_compact=llm_compact,
+                split_chars=split_chars,
+                cancel_event=cancel_event,
+                progress_pct=lambda p: self.q.put(("pct", p)),
+                overwrite_existing=overwrite_existing,
+                gpu_engine_dir=self._settings.get("gpu_engine_dir") or None,
+            )
+            self.q.put(("selected_done", result))
+        except ExportCancelledError as exc:
+            self.q.put(("cancelled", str(exc)))
+        except Exception as exc:
+            self.q.put(("error", f"{type(exc).__name__}: {exc}"))
+
     def worker_all(
         self,
         outdir,
@@ -1704,34 +2160,61 @@ class App(tk.Tk):
                 elif kind == "chats_loaded":
                     self.pick_chat_btn.configure(state="normal")
                     if not payload:
-                        messagebox.showinfo(APP_TITLE, "没有发现可导出的本地会话。")
+                        messagebox.showinfo(APP_TITLE, "没有发现可导出的本地会话。", parent=self)
                         continue
-                    dlg = _ChatPickerDialog(self, payload)
+                    existing = {
+                        ("u", x["username"]) if x.get("username") else ("n", x.get("name") or "")
+                        for x in self.selected_contacts
+                    }
+                    dlg = _ChatPickerDialog(self, payload, existing_keys=existing)
                     self.wait_window(dlg)
-                    if dlg.selected is not None:
-                        self._suppress_name_reset = True
-                        try:
-                            self.name_var.set(dlg.selected.get("name") or dlg.selected["username"])
-                        finally:
-                            self._suppress_name_reset = False
-                        self.selected_contact = dlg.selected
-                        self._remember_chat(
-                            dlg.selected.get("name") or dlg.selected["username"],
-                            dlg.selected.get("username") or "",
-                            bool(dlg.selected.get("is_group")),
-                        )
+                    if dlg.selected_list:
+                        self._set_selected_contacts(dlg.selected_list)
+                        for item in reversed(dlg.selected_list):
+                            self._recent_chats = record_recent_chat(
+                                self._recent_chats,
+                                name=item.get("name") or item["username"],
+                                username=item.get("username") or "",
+                                is_group=bool(item.get("is_group")),
+                            )
+                        self._save_current_settings()
                         self._refresh_history_and_combo()
-                        self.log(f"已选择会话：{dlg.selected.get('name')} ({dlg.selected['username']})")
+                        if len(dlg.selected_list) == 1:
+                            one = dlg.selected_list[0]
+                            self.log(f"已选择会话：{one.get('name')} ({one['username']})")
+                        else:
+                            names = "、".join(c.get("name") or c.get("username") for c in dlg.selected_list[:5])
+                            more = " 等" if len(dlg.selected_list) > 5 else ""
+                            self.log(f"已多选 {len(dlg.selected_list)} 个会话：{names}{more}")
                 elif kind == "chats_error":
                     self.pick_chat_btn.configure(state="normal")
                     self.log("加载会话列表失败：" + payload)
-                    messagebox.showerror(APP_TITLE, "加载会话列表失败：\n\n" + payload)
+                    self._record_event(
+                        category="app_error",
+                        action="list_chats",
+                        source="gui",
+                        status="error",
+                        summary="加载微信会话列表失败",
+                        error=str(payload),
+                    )
+                    messagebox.showerror(APP_TITLE, "加载会话列表失败：\n\n" + payload, parent=self)
                 elif kind == "cancelled":
+                    dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
+                    ctx = dict(self._export_context)
                     self._end_export_ui()
                     self.progress_bar.configure(value=0)
                     self.log("已取消导出（已完成识别的语音缓存已保存）。")
-                    messagebox.showinfo(APP_TITLE, "导出已取消，已完成识别的语音缓存已保存。")
+                    self._record_event(
+                        category="manual_export",
+                        action=f"export_{ctx.get('kind') or 'single'}",
+                        source="gui",
+                        status="cancelled",
+                        summary=f"已取消导出：{ctx.get('target') or '当前任务'}",
+                        metrics={"mode": ctx.get("mode") or "", **({"duration_sec": dur} if dur is not None else {})},
+                    )
+                    messagebox.showinfo(APP_TITLE, "导出已取消，已完成识别的语音缓存已保存。", parent=self)
                 elif kind == "done":
+                    dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
                     self.last_output = payload["output_dir"]
                     self.last_result = payload
                     self.log(f"输出：{payload['output_dir']}")
@@ -1771,12 +2254,30 @@ class App(tk.Tk):
                             if payload.get("no_new_messages")
                             else "所选日期范围内没有符合条件的消息。"
                         )
+                        self._record_event(
+                            category="manual_export",
+                            action="export_single",
+                            source="gui",
+                            status="no_new_messages" if payload.get("no_new_messages") else "ok",
+                            level="warning" if not cleanup_ok else "info",
+                            summary=f"手动导出「{payload.get('chat_name') or ''}」：{empty_msg}",
+                            metrics={
+                                "mode": payload.get("export_mode") or "full",
+                                "scope": payload.get("scope_label") or "",
+                                "exported_chats": 0,
+                                "added_messages": 0,
+                                **({"duration_sec": dur} if dur is not None else {}),
+                            },
+                            output_dir=str(payload.get("output_dir") or ""),
+                            error=str(cleanup_error or "") if not cleanup_ok else "",
+                        )
                         show_result(
                             APP_TITLE,
                             f"{empty_msg}\n\n"
                             f"会话：{payload['chat_name']}\n"
                             f"导出范围：{payload.get('scope_label') or '全部记录'}"
                             f"{cleanup_note}",
+                            parent=self,
                         )
                         continue
 
@@ -1794,6 +2295,43 @@ class App(tk.Tk):
                     )
                     if asr_all_failed:
                         show_result = messagebox.showwarning
+                    mode_lbl = payload.get("export_mode") or "full"
+                    added_n = int(payload.get("added_message_count", payload["message_count"]) or 0) if mode_lbl == "incremental" else int(payload.get("message_count") or 0)
+                    self._record_event(
+                        category="manual_export",
+                        action="export_single",
+                        source="gui",
+                        status="partial" if (asr_all_failed or not cleanup_ok) else "ok",
+                        summary=(
+                            f"手动导出「{payload.get('chat_name') or ''}」（{payload.get('scope_label') or '全部记录'}）："
+                            + (f"新增 {added_n} 条（共 {payload['message_count']} 条）" if mode_lbl == "incremental" else f"共 {payload['message_count']} 条消息")
+                        ),
+                        metrics={
+                            "mode": mode_lbl,
+                            "scope": payload.get("scope_label") or "",
+                            "exported_chats": 1,
+                            "added_messages": added_n if mode_lbl == "incremental" else 0,
+                            "total_messages": int(payload.get("message_count") or 0),
+                            "voice_transcripts": int(stats.get("voice_transcripts") or 0),
+                            "voice_transcripts_failed": int(stats.get("voice_transcripts_failed") or 0),
+                            **({"duration_sec": dur} if dur is not None else {}),
+                        },
+                        output_dir=str(payload.get("output_dir") or ""),
+                        error=(str(cleanup_error or "") if not cleanup_ok else ("语音转文字全部失败" if asr_all_failed else "")),
+                    )
+                    if asr_all_failed:
+                        self._record_event(
+                            category="asr_event",
+                            action="transcribe_failed",
+                            source="gui",
+                            status="warning",
+                            summary=f"「{payload.get('chat_name') or ''}」本次语音转文字全部失败（0/{stats.get('voices_requested', 0)}）",
+                            metrics={
+                                "voice_transcripts": 0,
+                                "voice_transcripts_failed": int(stats.get("voice_transcripts_failed") or 0),
+                            },
+                            output_dir=str(payload.get("output_dir") or ""),
+                        )
                     media_line = (
                         f"\n图片：{stats.get('images_exported', 0)}/"
                         f"{stats.get('images_requested', 0)}"
@@ -1836,8 +2374,101 @@ class App(tk.Tk):
                         f"已生成 TXT、Markdown 和 JSON{extra_note}。"
                         f"{asr_warn_note}"
                         f"{cleanup_note}",
+                        parent=self,
+                    )
+                elif kind == "selected_done":
+                    dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
+                    ctx = dict(self._export_context)
+                    self.last_output = payload["output_dir"]
+                    self.last_result = None
+                    self.log(f"输出：{payload['output_dir']}")
+                    self._end_export_ui()
+                    self.progress_bar.configure(value=100)
+                    out_exists = Path(payload["output_dir"]).exists()
+                    self.open_btn.configure(state="normal" if out_exists else "disabled")
+                    exported_chats = [c for c in (payload.get("chats") or []) if c.get("status") == "exported"]
+                    if len(exported_chats) == 1 and exported_chats[0].get("json"):
+                        self.last_result = {"json": exported_chats[0]["json"]}
+                        self.preview_btn.configure(state="normal")
+                    else:
+                        self.preview_btn.configure(state="disabled")
+                    self._refresh_history_and_combo()
+
+                    cleanup_ok = payload.get("sensitive_cache_cleanup", True)
+                    cleanup_error = payload.get("sensitive_cache_cleanup_error")
+                    cleanup_note = (
+                        ""
+                        if cleanup_ok
+                        else (
+                            "\n\n⚠ 敏感临时缓存自动清理失败。"
+                            "\n请点击“清除敏感缓存”重试。"
+                            + (f"\n详细信息：{cleanup_error}" if cleanup_error else "")
+                        )
+                    )
+                    detail_lines = []
+                    for item in (payload.get("chats") or [])[:10]:
+                        cname = item.get("name") or item.get("username") or "未命名"
+                        st = item.get("status")
+                        if st == "exported":
+                            detail_lines.append(f"• {cname}：+{item.get('added_message_count', 0)} 条（共 {item.get('message_count', 0)} 条）")
+                        elif st == "skipped_up_to_date":
+                            detail_lines.append(f"• {cname}：无新增")
+                        elif st == "skipped_empty":
+                            detail_lines.append(f"• {cname}：无符合消息")
+                        else:
+                            detail_lines.append(f"• {cname}：失败（{item.get('error') or '未知'}）")
+                    if len(payload.get("chats") or []) > 10:
+                        detail_lines.append(f"… 共 {len(payload.get('chats') or [])} 个会话")
+                    detail_block = ("\n\n" + "\n".join(detail_lines)) if detail_lines else ""
+                    failed_n = int(payload.get("failed") or 0)
+                    exported_n = int(payload.get("exported") or 0)
+                    up_to_date_n = int(payload.get("skipped_up_to_date") or 0)
+                    st_code = "partial" if failed_n > 0 and (exported_n + up_to_date_n) > 0 else ("error" if failed_n > 0 else ("warning" if not cleanup_ok else "ok"))
+                    self._record_event(
+                        category="manual_export",
+                        action="export_selected",
+                        source="gui",
+                        status=st_code,
+                        summary=(
+                            f"多会话导出完成：选中 {payload['selected_total']} 个，成功 {exported_n} 个（+{payload.get('total_added_messages', 0)} 条），"
+                            f"无新增 {up_to_date_n} 个，失败 {failed_n} 个"
+                        ),
+                        detail="；".join(detail_lines[:8]),
+                        metrics={
+                            "mode": ctx.get("mode") or "",
+                            "target_chats": int(payload.get("selected_total") or 0),
+                            "exported_chats": exported_n,
+                            "up_to_date_chats": up_to_date_n,
+                            "skipped_empty_chats": int(payload.get("skipped_empty") or 0),
+                            "failed_chats": failed_n,
+                            "added_messages": int(payload.get("total_added_messages") or 0),
+                            "total_messages": int(payload.get("total_messages") or 0),
+                            **({"duration_sec": dur} if dur is not None else {}),
+                        },
+                        output_dir=str(payload.get("output_dir") or ""),
+                        error=str(cleanup_error or "") if not cleanup_ok else "",
+                    )
+                    show_result = (
+                        messagebox.showinfo
+                        if (cleanup_ok and payload.get("failed", 0) == 0)
+                        else messagebox.showwarning
+                    )
+                    show_result(
+                        APP_TITLE,
+                        "多会话导出完成。\n\n"
+                        f"已选会话：{payload['selected_total']}\n"
+                        f"成功更新：{payload['exported']}\n"
+                        f"无新增跳过：{payload.get('skipped_up_to_date', 0)}\n"
+                        f"无消息跳过：{payload['skipped_empty']}\n"
+                        f"失败：{payload['failed']}\n"
+                        f"新增消息：{payload.get('total_added_messages', 0)} 条"
+                        f"{detail_block}"
+                        f"{cleanup_note}",
+                        parent=self,
                     )
                 elif kind == "all_done":
+                    dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
+                    ctx = dict(self._export_context)
                     self.last_output = payload["output_dir"]
                     self.last_result = None
                     self.log(f"输出：{payload['output_dir']}")
@@ -1864,9 +2495,33 @@ class App(tk.Tk):
                         if unresolved
                         else ""
                     )
+                    failed_n = int(payload.get("failed") or 0)
+                    exported_n = int(payload.get("exported") or 0)
+                    st_code = "partial" if failed_n > 0 and exported_n > 0 else ("error" if failed_n > 0 else ("warning" if not cleanup_ok else "ok"))
+                    self._record_event(
+                        category="manual_export",
+                        action="export_all",
+                        source="gui",
+                        status=st_code,
+                        summary=(
+                            f"批量导出全部会话：处理 {payload['selected_total']} 个，成功 {exported_n} 个，"
+                            f"失败 {failed_n} 个，共 {payload.get('total_messages', 0)} 条消息"
+                        ),
+                        metrics={
+                            "mode": ctx.get("mode") or "",
+                            "target_chats": int(payload.get("selected_total") or 0),
+                            "exported_chats": exported_n,
+                            "skipped_empty_chats": int(payload.get("skipped_empty") or 0),
+                            "failed_chats": failed_n,
+                            "total_messages": int(payload.get("total_messages") or 0),
+                            **({"duration_sec": dur} if dur is not None else {}),
+                        },
+                        output_dir=str(payload.get("output_dir") or ""),
+                        error=str(cleanup_error or "") if not cleanup_ok else "",
+                    )
                     show_result = (
                         messagebox.showinfo
-                        if cleanup_ok
+                        if (cleanup_ok and failed_n == 0)
                         else messagebox.showwarning
                     )
                     show_result(
@@ -1881,6 +2536,7 @@ class App(tk.Tk):
                         f"{unresolved_note}\n\n"
                         f"总索引：\n{payload['index_md']}"
                         f"{cleanup_note}",
+                        parent=self,
                     )
                 elif kind == "cache_cleared":
                     self._end_export_ui()
@@ -1891,6 +2547,21 @@ class App(tk.Tk):
                             self.log(f"已清除：{path}")
                     else:
                         self.log("没有发现需要清理的敏感缓存。")
+                    self._record_event(
+                        category="cache_cleanup",
+                        action="manual_cleanup",
+                        source="gui",
+                        status="warning" if failed else "ok",
+                        summary=(
+                            f"手动清理敏感缓存：清除 {len(removed)} 项，失败 {len(failed)} 项"
+                            if (removed or failed)
+                            else "手动清理敏感缓存：无残留可清理"
+                        ),
+                        metrics={"removed_count": len(removed), "failed_count": len(failed)},
+                        error="; ".join(
+                            f"{item.get('path')}：{item.get('error')}" for item in failed[:5]
+                        ) if failed else "",
+                    )
                     if failed:
                         details = "\n".join(
                             f"{item.get('path')}：{item.get('error')}"
@@ -1902,6 +2573,7 @@ class App(tk.Tk):
                             "部分敏感缓存清理失败。\n\n"
                             "请确认没有其他程序正在使用这些文件，然后重试。\n\n"
                             + details,
+                            parent=self,
                         )
                     else:
                         messagebox.showinfo(
@@ -1909,17 +2581,34 @@ class App(tk.Tk):
                             "敏感缓存清理完成。"
                             if removed
                             else "没有发现需要清理的敏感缓存。",
+                            parent=self,
                         )
                 elif kind == "cache_clear_error":
                     self._end_export_ui()
                     self.log("敏感缓存清理失败：" + payload)
+                    self._record_event(
+                        category="cache_cleanup",
+                        action="manual_cleanup",
+                        source="gui",
+                        status="error",
+                        summary="手动清理敏感缓存失败",
+                        error=str(payload),
+                    )
                     messagebox.showerror(
                         APP_TITLE,
                         "敏感缓存清理失败：\n\n" + payload,
+                        parent=self,
                     )
                 elif kind == "asr_installed":
                     self._end_export_ui()
                     self.log("本地语音识别模型安装完成，继续导出。")
+                    self._record_event(
+                        category="asr_event",
+                        action="install_asr_model",
+                        source="gui",
+                        status="ok",
+                        summary="本地语音识别模型安装完成",
+                    )
                     resume = (
                         self.start_export_all if self.pending_all
                         else self.start_export
@@ -1928,6 +2617,13 @@ class App(tk.Tk):
                 elif kind == "rust_silk_installed":
                     self._end_export_ui()
                     self.log("rust-silk 安装完成，继续导出。")
+                    self._record_event(
+                        category="asr_event",
+                        action="install_rust_silk",
+                        source="gui",
+                        status="ok",
+                        summary="rust-silk 语音解码器安装完成",
+                    )
                     resume = (
                         self.start_export_all if self.pending_all
                         else self.start_export
@@ -1936,23 +2632,53 @@ class App(tk.Tk):
                 elif kind == "rust_silk_error":
                     self._end_export_ui()
                     self.log("rust-silk 安装失败：" + payload)
+                    self._record_event(
+                        category="asr_event",
+                        action="install_rust_silk",
+                        source="gui",
+                        status="error",
+                        summary="rust-silk 语音解码器安装失败",
+                        error=str(payload),
+                    )
                     messagebox.showerror(
                         APP_TITLE,
                         "rust-silk 安装失败：\n\n" + payload,
+                        parent=self,
                     )
                 elif kind == "asr_error":
                     self._end_export_ui()
                     self.log("本地语音识别模型安装失败：" + payload)
+                    self._record_event(
+                        category="asr_event",
+                        action="install_asr_model",
+                        source="gui",
+                        status="error",
+                        summary="本地语音识别模型安装失败",
+                        error=str(payload),
+                    )
                     messagebox.showerror(
                         APP_TITLE,
                         "本地语音识别模型安装失败：\n\n" + payload,
+                        parent=self,
                     )
                 elif kind == "error":
+                    dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
+                    ctx = dict(self._export_context)
                     self._end_export_ui()
                     self.log("导出失败：" + payload)
+                    self._record_event(
+                        category="manual_export",
+                        action=f"export_{ctx.get('kind') or 'single'}",
+                        source="gui",
+                        status="error",
+                        summary=f"手动导出失败：{ctx.get('target') or '当前会话'}",
+                        metrics={"mode": ctx.get("mode") or "", **({"duration_sec": dur} if dur is not None else {})},
+                        error=str(payload),
+                    )
                     messagebox.showerror(
                         APP_TITLE,
                         "导出失败：\n\n" + payload,
+                        parent=self,
                     )
         except queue.Empty:
             pass
@@ -1997,6 +2723,7 @@ class App(tk.Tk):
                 APP_TITLE,
                 "这个文件夹里没有找到可预览的导出 JSON 文件（chat_merged_parsed.json / chat_full_parsed.json / chat_delta_parsed.json / chat_range_parsed.json）。\n\n"
                 "请选择一个具体的聊天导出文件夹。",
+                parent=self,
             )
             return
 
@@ -2013,6 +2740,6 @@ class App(tk.Tk):
 if __name__ == "__main__":
     if "--run-scheduled" in sys.argv[1:]:
         res = run_scheduled_export()
-        ok_statuses = {"ok", "skipped_wechat_not_running", "empty", "locked"}
+        ok_statuses = {"ok", "skipped_wechat_not_running", "skipped_no_change", "empty", "locked"}
         raise SystemExit(0 if res.get("status") in ok_statuses else 1)
     App().mainloop()
