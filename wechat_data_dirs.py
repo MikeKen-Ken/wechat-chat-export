@@ -11,6 +11,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
+from window_utils import place_child_window
+
 WECHAT_DATA_SUBDIRS = ("xwechat_files", "WeChat Files", "xwechat_files_data")
 _CONFIG_EXTS = {".ini", ".json", ".txt", ".cfg", ".conf", ".xml"}
 _WINDOWS_PATH_RE = re.compile(r"(?i)(?:[a-z]:[\\/][^\r\n\"'<>|?*]+)")
@@ -364,11 +366,10 @@ def choose_wechat_data_dir(parent, current: str | None = None) -> str | None:
 
     result = {"path": None}
     win = tk.Toplevel(parent)
+    win.withdraw()
     win.title("选择微信数据目录")
-    win.geometry("900x420")
     win.minsize(760, 330)
     win.transient(parent)
-    win.grab_set()
     win.grid_rowconfigure(1, weight=1)
     win.grid_columnconfigure(0, weight=1)
 
@@ -486,5 +487,13 @@ def choose_wechat_data_dir(parent, current: str | None = None) -> str | None:
 
     tree.bind("<Double-1>", use_selected)
     win.protocol("WM_DELETE_WINDOW", win.destroy)
+    place_child_window(
+        win,
+        parent,
+        width=900,
+        height=420,
+        min_size=(760, 330),
+        modal=True,
+    )
     win.wait_window()
     return result["path"]

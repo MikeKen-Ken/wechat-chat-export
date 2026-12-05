@@ -454,6 +454,260 @@ class SchedulerUnitTests(unittest.TestCase):
             lines_warn = scheduler.format_schedule_run_lines(mixed[2])
             self.assertTrue(lines_warn[0].startswith("[定时导出] 2026-12-03 22:00:02 | ⚠ "))
 
+    def test_validate_interval_hours_and_dual_mode_migration(self):
+        self.assertEqual(scheduler.validate_interval_hours(2), 2)
+        self.assertEqual(scheduler.validate_interval_hours(" 12 "), 12)
+        for bad in (0, -1, 25, "abc", True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    scheduler.validate_interval_hours(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "schedule.json"
+            # Legacy enabled=True migrates to daily_enabled=True, interval_enabled=False
+            cfg.write_text(json.dumps({
+                "enabled": True,
+                "time": "21:30",
+                "chats": [{"name": "测试群", "username": "g1@chatroom", "is_group": True}],
+            }), encoding="utf-8")
+            migrated = scheduler.load_schedule(cfg)
+            self.assertTrue(migrated["enabled"])
+            self.assertTrue(migrated["daily_enabled"])
+            self.assertFalse(migrated["interval_enabled"])
+            self.assertEqual(migrated["interval_hours"], 2)
+
+            # Interval-only and dual-mode save/load + fingerprint preservation
+            scheduler.save_schedule({
+                "daily_enabled": False,
+                "interval_enabled": True,
+                "interval_hours": 3,
+                "time": "22:00",
+                "chats": [{"name": "测试群", "username": "g1@chatroom", "is_group": True}],
+                "last_db_fingerprint": "fp_abc",
+                "last_context_hash": "ctx_xyz",
+            }, path=cfg)
+            loaded = scheduler.load_schedule(cfg)
+            self.assertTrue(loaded["enabled"])
+            self.assertFalse(loaded["daily_enabled"])
+            self.assertTrue(loaded["interval_enabled"])
+            self.assertEqual(loaded["interval_hours"], 3)
+            self.assertEqual(loaded["last_db_fingerprint"], "fp_abc")
+            self.assertEqual(loaded["last_context_hash"], "ctx_xyz")
+            self.assertEqual(scheduler.describe_schedule_triggers(loaded), "每隔 3 小时")
+
+            # Partial save without fingerprint preserves existing fingerprint
+            scheduler.save_schedule({
+                "daily_enabled": True,
+                "interval_enabled": True,
+                "interval_hours": 4,
+                "time": "23:15",
+                "chats": [{"name": "测试群", "username": "g1@chatroom", "is_group": True}],
+            }, path=cfg)
+            both = scheduler.load_schedule(cfg)
+            self.assertTrue(both["enabled"])
+            self.assertTrue(both["daily_enabled"])
+            self.assertTrue(both["interval_enabled"])
+            self.assertEqual(both["last_db_fingerprint"], "fp_abc")
+            self.assertEqual(scheduler.describe_schedule_triggers(both), "每天 23:15 + 每隔 4 小时")
+            self.assertEqual(scheduler.format_schedule_button_label(both), "定时（23:15+每4h）")
+
+    def test_build_task_xml_dual_and_interval_modes(self):
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+        # Interval-only
+        xml_int = scheduler.build_task_xml(
+            "22:00",
+            r"C:\App\tool.exe",
+            "--run-scheduled",
+            daily_enabled=False,
+            interval_enabled=True,
+            interval_hours=3,
+        )
+        root_int = ET.fromstring(xml_int.encode("utf-16"))
+        trigs_int = root_int.findall(".//t:Triggers/t:CalendarTrigger", ns)
+        self.assertEqual(len(trigs_int), 1)
+        self.assertEqual(trigs_int[0].find(".//t:Repetition/t:Interval", ns).text, "PT3H")
+        self.assertEqual(trigs_int[0].find(".//t:Repetition/t:Duration", ns).text, "P1D")
+
+        # Dual-mode (daily + interval)
+        xml_dual = scheduler.build_task_xml(
+            "21:15",
+            r"C:\App\tool.exe",
+            "--run-scheduled",
+            daily_enabled=True,
+            interval_enabled=True,
+            interval_hours=2,
+        )
+        root_dual = ET.fromstring(xml_dual.encode("utf-16"))
+        trigs_dual = root_dual.findall(".//t:Triggers/t:CalendarTrigger", ns)
+        self.assertEqual(len(trigs_dual), 2)
+        self.assertTrue(trigs_dual[0].find("t:StartBoundary", ns).text.endswith("T21:15:00"))
+        self.assertEqual(trigs_dual[1].find(".//t:Repetition/t:Interval", ns).text, "PT2H")
+
+        # Both disabled raises ValueError
+        with self.assertRaises(ValueError):
+            scheduler.build_task_xml(
+                "22:00",
+                r"C:\App\tool.exe",
+                "--run-scheduled",
+                daily_enabled=False,
+                interval_enabled=False,
+            )
+
+    def test_db_fingerprint_fast_skip_and_idle_history_folding(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_p = root / "schedule.json"
+            set_p = root / "settings.json"
+            log_p = root / "logs" / "schedule.log"
+            lock_p = root / "schedule.lock"
+            out_dir = root / "exports"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / ".export_state.json").write_text(
+                json.dumps({"version": 1, "chats": {"wxid_bu": {"last_sort_seq": 10}}}),
+                encoding="utf-8",
+            )
+            db_root = root / "xwechat_files"
+            msg_dir = db_root / "wxid_self" / "db_storage" / "message"
+            msg_dir.mkdir(parents=True, exist_ok=True)
+            (msg_dir / "message_0.db").write_bytes(b"db0-v1")
+            (msg_dir / "message_0.db-wal").write_bytes(b"wal-v1")
+
+            scheduler.save_schedule({
+                "daily_enabled": False,
+                "interval_enabled": True,
+                "interval_hours": 1,
+                "chats": [{"name": "布老师", "username": "wxid_bu", "is_group": False}],
+            }, path=cfg_p)
+            app_config.save_settings({"out_dir": str(out_dir), "db_dir": str(db_root)}, path=set_p)
+
+            idle_ret = {
+                "selected_total": 1,
+                "exported": 0,
+                "skipped_up_to_date": 1,
+                "skipped_empty": 0,
+                "failed": 0,
+                "total_added_messages": 0,
+                "chats": [{"name": "布老师", "status": "skipped_up_to_date", "added_message_count": 0}],
+            }
+            with (
+                patch.object(scheduler, "is_wechat_running", return_value=True),
+                patch.object(scheduler.exporter_core, "export_selected_chats", return_value=idle_ret) as exp_mock,
+            ):
+                # Run 1: no prior fingerprint -> calls export_selected_chats, saves idle + fp
+                r1 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+                self.assertEqual(r1["status"], "ok")
+                self.assertEqual(exp_mock.call_count, 1)
+
+                # Run 2: same DB files + same context -> fast-skip WITHOUT calling export_selected_chats
+                r2 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+                self.assertEqual(r2["status"], "skipped_no_change")
+                self.assertEqual(exp_mock.call_count, 1)
+
+                # Run 3: another fast-skip -> still folded into 1 history item (check_count=3)
+                r3 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+                self.assertEqual(r3["status"], "skipped_no_change")
+                self.assertEqual(exp_mock.call_count, 1)
+                hist = scheduler.load_schedule(cfg_p)["run_history"]
+                self.assertEqual(len(hist), 1)
+                self.assertEqual(hist[0]["check_count"], 3)
+                self.assertIn("连续检查 3 次", hist[0]["summary"])
+
+                # Run 4: source="test" never fast-skips and starts a separate entry
+                r4 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p, source="test"
+                )
+                self.assertEqual(r4["status"], "ok")
+                self.assertEqual(exp_mock.call_count, 2)
+                self.assertEqual(len(scheduler.load_schedule(cfg_p)["run_history"]), 2)
+
+                # Run 5: WAL grows -> fingerprint changes -> executes export_selected_chats
+                (msg_dir / "message_0.db-wal").write_bytes(b"wal-v2-longer")
+                r5 = scheduler.run_scheduled_export(
+                    schedule_path=cfg_p, settings_path=set_p, log_path=log_p, lock_path=lock_p
+                )
+                self.assertEqual(r5["status"], "ok")
+                self.assertEqual(exp_mock.call_count, 3)
+
+    def test_checkpoint_retry_recovers_and_export_selected_chats_range(self):
+        core = _load_core_for_schedule()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            conn = sqlite3.connect(msg_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_bu')")
+            import hashlib
+            md5hex = hashlib.md5(b"wxid_bu").hexdigest()
+            conn.execute(
+                f'CREATE TABLE "Msg_{md5hex}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            # 2026-11-10 and 2026-11-20
+            conn.execute(
+                f'INSERT INTO "Msg_{md5hex}" VALUES (1, 1, 101, 2, 1794276000, "nov10", NULL, NULL, NULL, 10)'
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{md5hex}" VALUES (2, 1, 102, 2, 1795140000, "nov20", NULL, NULL, NULL, 20)'
+            )
+            conn.commit()
+            conn.close()
+
+            class FlakyDB:
+                def __init__(self):
+                    self.calls = 0
+                    self.invalidated = 0
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): message/message_0.db")
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _invalidate_cache(self):
+                    self.invalidated += 1
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_bu": "布老师"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            flaky = FlakyDB()
+            with (
+                patch.object(core, "_create_sensitive_workdir", return_value=root / "work"),
+                patch.object(core, "_cleanup_sensitive_workdir", return_value=(True, None)),
+                patch.object(core, "_upstream_sensitive_sandbox") as sb_ctx,
+                patch.object(core, "WeChatDB", return_value=flaky),
+                patch.object(core.time, "sleep", return_value=None),
+            ):
+                sb_ctx.return_value.__enter__ = lambda s: None
+                sb_ctx.return_value.__exit__ = lambda s, *a: False
+                res = core.export_selected_chats(
+                    targets=[{"name": "布老师", "username": "wxid_bu", "is_group": False}],
+                    out_root=root / "exports",
+                    export_images=False,
+                    export_files=False,
+                    export_voices=False,
+                    export_videos=False,
+                    transcribe_voices=False,
+                    start_date="2026-11-15",
+                    end_date="2026-11-25",
+                    incremental=False,
+                )
+
+            self.assertEqual(res["exported"], 1)
+            self.assertEqual(res["total_messages"], 1)
+            self.assertEqual(flaky.invalidated, 1)
+            self.assertGreaterEqual(flaky.calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

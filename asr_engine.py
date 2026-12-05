@@ -384,7 +384,7 @@ def install_local_asr_model(
     model_id: str | None = None,
     *,
     progress=None,
-    app_version: str = "1.6.1",
+    app_version: str = "1.7.0",
     runtime_resource_fn=None,
 ) -> str:
     """Download, verify, and atomically install the selected local ASR model."""

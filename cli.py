@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import argparse
+import time
 
 from asr_engine import ASR_MODELS, default_asr_model
+from event_log import append_event
 from exporter_core import (
     clear_sensitive_cache,
     export_all_chats,
@@ -172,6 +174,17 @@ if __name__ == "__main__":
         if not report.get("removed"):
             print("没有发现需要清理的敏感缓存。")
         failed = report.get("failed") or []
+        try:
+            append_event(
+                category="cache_cleanup",
+                action="cli_cleanup",
+                source="cli",
+                status="warning" if failed else "ok",
+                summary=f"CLI 清理敏感缓存：清除 {len(report.get('removed') or [])} 项，失败 {len(failed)} 项",
+                metrics={"removed_count": len(report.get("removed") or []), "failed_count": len(failed)},
+            )
+        except Exception:
+            pass
         if failed:
             for item in failed:
                 print(
@@ -198,6 +211,18 @@ if __name__ == "__main__":
             llm_compact=a.llm_compact or True,
             split_chars=a.split_chars,
         )
+        try:
+            append_event(
+                category="merge_export",
+                action="cli_merge_dir",
+                source="cli",
+                status="ok",
+                summary=f"CLI 合并完成：{res['chat_name']}（{res['source_count']} 批次 -> {res['message_count']} 条消息）",
+                metrics={"source_batches": int(res.get("source_count") or 0), "total_messages": int(res.get("message_count") or 0)},
+                output_dir=str(res.get("output_dir") or a.merge_dir),
+            )
+        except Exception:
+            pass
         print(f"合并完成：{res['source_count']} 个批次 -> {res['message_count']} 条消息")
         print("TXT:", res["txt"])
         if res.get("compact_txt"):
@@ -209,6 +234,7 @@ if __name__ == "__main__":
     if a.export_all:
         if a.name:
             print(f"注意：已指定 --all，忽略会话关键词“{a.name}”。")
+        t0 = time.monotonic()
         result = export_all_chats(
             a.out,
             progress=print,
@@ -230,6 +256,28 @@ if __name__ == "__main__":
             overwrite_existing=a.overwrite_existing,
             gpu_engine_dir=a.gpu_dir,
         )
+        dur = time.monotonic() - t0
+        try:
+            failed_n = int(result.get("failed") or 0)
+            exported_n = int(result.get("exported") or 0)
+            append_event(
+                category="manual_export",
+                action="cli_export_all",
+                source="cli",
+                status="partial" if failed_n > 0 and exported_n > 0 else ("error" if failed_n > 0 else "ok"),
+                summary=f"CLI 批量导出全部：处理 {result['selected_total']} 个，成功 {exported_n} 个，失败 {failed_n} 个，共 {result['total_messages']} 条消息",
+                metrics={
+                    "target_chats": int(result.get("selected_total") or 0),
+                    "exported_chats": exported_n,
+                    "skipped_empty_chats": int(result.get("skipped_empty") or 0),
+                    "failed_chats": failed_n,
+                    "total_messages": int(result.get("total_messages") or 0),
+                    "duration_sec": dur,
+                },
+                output_dir=str(result.get("output_dir") or a.out),
+            )
+        except Exception:
+            pass
         print(
             f"可可靠识别会话 {result['discovered_total']}，"
             f"本次处理 {result['selected_total']}；"
@@ -254,7 +302,7 @@ if __name__ == "__main__":
     if a.run_scheduled:
         res = run_scheduled_export(progress=print)
         print(res.get("summary") or res.get("status"))
-        ok_statuses = {"ok", "skipped_wechat_not_running", "empty", "locked"}
+        ok_statuses = {"ok", "skipped_wechat_not_running", "skipped_no_change", "empty", "locked"}
         raise SystemExit(0 if res.get("status") in ok_statuses else 1)
 
     if not a.name:
@@ -264,6 +312,7 @@ if __name__ == "__main__":
             "--clear-sensitive-cache"
         )
 
+    t0 = time.monotonic()
     result = export_chat(
         a.name,
         a.out,
@@ -285,6 +334,32 @@ if __name__ == "__main__":
         overwrite_existing=a.overwrite_existing,
         gpu_engine_dir=a.gpu_dir,
     )
+    dur = time.monotonic() - t0
+    try:
+        ms = result.get("media_stats") or {}
+        mode_lbl = result.get("export_mode") or ("incremental" if a.incremental else "full")
+        msg_cnt = int(result.get("message_count") or 0)
+        chat_lbl = result.get("chat_name") or a.name
+        summary_msg = f"CLI 导出「{chat_lbl}」：无新增消息" if result.get("no_new_messages") else f"CLI 导出「{chat_lbl}」：共 {msg_cnt} 条消息"
+        append_event(
+            category="manual_export",
+            action="cli_export_chat",
+            source="cli",
+            status="no_new_messages" if result.get("no_new_messages") else "ok",
+            summary=summary_msg,
+            metrics={
+                "mode": mode_lbl,
+                "exported_chats": 0 if result.get("no_new_messages") else 1,
+                "added_messages": int(result.get("added_message_count") or 0) if mode_lbl == "incremental" else 0,
+                "total_messages": msg_cnt,
+                "voice_transcripts": int(ms.get("voice_transcripts") or 0),
+                "voice_transcripts_failed": int(ms.get("voice_transcripts_failed") or 0),
+                "duration_sec": dur,
+            },
+            output_dir=str(result.get("output_dir") or a.out),
+        )
+    except Exception:
+        pass
     if result.get("no_new_messages"):
         print("没有新增消息，跳过本次增量导出。")
     elif result.get("no_matching_messages"):

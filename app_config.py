@@ -7,9 +7,12 @@ import os
 import stat
 from pathlib import Path
 
+from window_utils import sanitize_window_bounds_entry
+
 APP_DATA_DIR_NAME = "WeChat-Chat-Export-for-LLM"
 SETTINGS_FILENAME = "settings.json"
 MAX_RECENT_CHATS = 30
+MAX_WINDOW_BOUNDS_KEYS = 20
 
 DEFAULT_SETTINGS = {
     "out_dir": "",
@@ -28,6 +31,7 @@ DEFAULT_SETTINGS = {
     "split_chars": 50000,
     "overwrite_existing": True,
     "recent_chats": [],
+    "window_bounds": {},
 }
 
 
@@ -103,6 +107,23 @@ def record_recent_chat(
     return [entry] + rest[: max(0, limit - 1)]
 
 
+def _sanitize_window_bounds(raw) -> dict[str, dict[str, int]]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, dict[str, int]] = {}
+    for key, val in raw.items():
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            continue
+        entry = sanitize_window_bounds_entry(val)
+        if entry is None:
+            continue
+        cleaned[clean_key] = entry
+        if len(cleaned) >= MAX_WINDOW_BOUNDS_KEYS:
+            break
+    return cleaned
+
+
 def _normalize_split_chars(val, default_val: int) -> int:
     try:
         num = int(val)
@@ -117,7 +138,11 @@ def load_settings(path: Path | None = None) -> dict:
     """Load saved user settings, falling back to safe defaults on missing/corrupt JSON."""
     cfg_path = Path(path) if path is not None else settings_file_path()
     merged = {
-        k: (list(v) if isinstance(v, list) else v)
+        k: (
+            list(v)
+            if isinstance(v, list)
+            else (dict(v) if isinstance(v, dict) else v)
+        )
         for k, v in DEFAULT_SETTINGS.items()
     }
     if not cfg_path.is_file():
@@ -135,6 +160,8 @@ def load_settings(path: Path | None = None) -> dict:
         val = raw[key]
         if key == "recent_chats":
             merged[key] = _sanitize_recent_chats(val)
+        elif key == "window_bounds":
+            merged[key] = _sanitize_window_bounds(val)
         elif key == "split_chars":
             merged[key] = _normalize_split_chars(val, default_val)
         elif isinstance(default_val, bool):
@@ -168,6 +195,8 @@ def save_settings(settings: dict, path: Path | None = None) -> Path:
         val = settings.get(key, default_val)
         if key == "recent_chats":
             payload[key] = _sanitize_recent_chats(val)
+        elif key == "window_bounds":
+            payload[key] = _sanitize_window_bounds(val)
         elif key == "split_chars":
             payload[key] = _normalize_split_chars(val, default_val)
         elif isinstance(default_val, bool):
