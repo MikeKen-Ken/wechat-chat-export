@@ -12,6 +12,7 @@ from window_utils import sanitize_window_bounds_entry
 APP_DATA_DIR_NAME = "WeChat-Chat-Export-for-LLM"
 SETTINGS_FILENAME = "settings.json"
 MAX_RECENT_CHATS = 30
+MAX_SELECTED_CHATS = 200
 MAX_WINDOW_BOUNDS_KEYS = 20
 
 DEFAULT_SETTINGS = {
@@ -31,6 +32,7 @@ DEFAULT_SETTINGS = {
     "split_chars": 50000,
     "overwrite_existing": True,
     "recent_chats": [],
+    "last_selected_chats": [],
     "window_bounds": {},
 }
 
@@ -160,6 +162,8 @@ def load_settings(path: Path | None = None) -> dict:
         val = raw[key]
         if key == "recent_chats":
             merged[key] = _sanitize_recent_chats(val)
+        elif key == "last_selected_chats":
+            merged[key] = _sanitize_recent_chats(val, limit=MAX_SELECTED_CHATS)
         elif key == "window_bounds":
             merged[key] = _sanitize_window_bounds(val)
         elif key == "split_chars":
@@ -195,6 +199,8 @@ def save_settings(settings: dict, path: Path | None = None) -> Path:
         val = settings.get(key, default_val)
         if key == "recent_chats":
             payload[key] = _sanitize_recent_chats(val)
+        elif key == "last_selected_chats":
+            payload[key] = _sanitize_recent_chats(val, limit=MAX_SELECTED_CHATS)
         elif key == "window_bounds":
             payload[key] = _sanitize_window_bounds(val)
         elif key == "split_chars":

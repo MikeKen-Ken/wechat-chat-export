@@ -161,10 +161,39 @@ def is_wechat_running() -> bool:
     return False
 
 
+def _chat_identity_key(name: str, username: str) -> tuple[str, str]:
+    uname = str(username or "").strip()
+    if uname:
+        return ("u", uname)
+    return ("n", str(name or "").strip().casefold())
+
+
+def _matches_identity_keys(
+    name: str,
+    username: str,
+    keys: set[tuple[str, str]] | None,
+) -> bool:
+    if not keys:
+        return False
+    uname = str(username or "").strip()
+    cname = str(name or "").strip()
+    if uname and ("u", uname) in keys:
+        return True
+    if cname and (("n", cname) in keys or ("n", cname.casefold()) in keys):
+        return True
+    return False
+
+
 class _ChatPickerDialog(tk.Toplevel):
     """Searchable multi-select modal dialog for choosing local private/group chats."""
 
-    def __init__(self, parent, chats: list[dict], existing_keys: set[tuple[str, str]] | None = None):
+    def __init__(
+        self,
+        parent,
+        chats: list[dict],
+        existing_keys: set[tuple[str, str]] | None = None,
+        scheduled_keys: set[tuple[str, str]] | None = None,
+    ):
         super().__init__(parent)
         self.withdraw()
         self.title("选择微信会话（支持多选）")
@@ -176,13 +205,17 @@ class _ChatPickerDialog(tk.Toplevel):
         self.selected = None
         self.selected_list: list[dict] = []
         self._checked: set[int] = set()
+        self._scheduled_indices: list[int] = []
 
         existing = existing_keys or set()
+        scheduled = scheduled_keys or set()
         for idx, c in enumerate(self.all_chats):
             uname = str(c.get("username") or "").strip()
             name = str(c.get("name") or "").strip()
-            if (uname and ("u", uname) in existing) or (name and ("n", name) in existing):
+            if _matches_identity_keys(name, uname, existing):
                 self._checked.add(idx)
+            if _matches_identity_keys(name, uname, scheduled):
+                self._scheduled_indices.append(idx)
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -195,8 +228,17 @@ class _ChatPickerDialog(tk.Toplevel):
         self.query_var.trace_add("write", lambda *_: self._refresh_filter())
         search_entry = ttk.Entry(search_row, textvariable=self.query_var)
         search_entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
-        ttk.Button(search_row, text="全选当前", command=self._select_filtered).grid(row=0, column=2, padx=(0, 4))
-        ttk.Button(search_row, text="清空当前", command=self._clear_filtered).grid(row=0, column=3)
+        col_idx = 2
+        if self._scheduled_indices:
+            ttk.Button(
+                search_row,
+                text=f"勾选定时({len(self._scheduled_indices)})",
+                command=self._select_scheduled,
+            ).grid(row=0, column=col_idx, padx=(0, 4))
+            col_idx += 1
+        ttk.Button(search_row, text="全选当前", command=self._select_filtered).grid(row=0, column=col_idx, padx=(0, 4))
+        col_idx += 1
+        ttk.Button(search_row, text="清空当前", command=self._clear_filtered).grid(row=0, column=col_idx)
 
         body = ttk.Frame(self, padding=(12, 0, 12, 8))
         body.grid(row=1, column=0, sticky="nsew")
@@ -259,10 +301,12 @@ class _ChatPickerDialog(tk.Toplevel):
             name = str(c.get("name") or "")
             uname = str(c.get("username") or "")
             kind = "群聊" if c.get("is_group") else "私聊"
+            members_text = " ".join(str(m) for m in (c.get("members") or []))
             if q and (
                 q not in name.casefold()
                 and q not in uname.casefold()
                 and q not in kind.casefold()
+                and q not in members_text.casefold()
             ):
                 continue
             self.filtered_indices.append(idx)
@@ -316,6 +360,10 @@ class _ChatPickerDialog(tk.Toplevel):
             self._checked.add(idx)
         self._confirm()
 
+    def _select_scheduled(self):
+        self._checked.update(self._scheduled_indices)
+        self._refresh_filter()
+
     def _select_filtered(self):
         self._checked.update(self.filtered_indices)
         self._refresh_filter()
@@ -341,18 +389,33 @@ class _ChatPickerDialog(tk.Toplevel):
 class _ExportHistoryDialog(tk.Toplevel):
     """Modal browser for historical exports, incremental ranges, and quick AI actions."""
 
-    def __init__(self, parent, records: list[dict], on_preview, on_open_path):
+    def __init__(
+        self,
+        parent,
+        records: list[dict],
+        on_preview,
+        on_open_path,
+        existing_keys: set[tuple[str, str]] | None = None,
+    ):
         super().__init__(parent)
         self.withdraw()
-        self.title("历史导出记录")
-        self.minsize(740, 380)
+        self.title("历史导出记录（支持多选续导）")
+        self.minsize(780, 380)
         self.transient(parent)
 
-        self.all_records = records
+        self.all_records = list(records)
+        self.filtered_indices: list[int] = []
         self.filtered: list[dict] = list(records)
+        self._checked: set[int] = set()
         self.selected_for_incremental: dict | None = None
+        self.selected_records: list[dict] = []
         self._on_preview = on_preview
         self._on_open_path = on_open_path
+
+        existing = existing_keys or set()
+        for idx, rec in enumerate(self.all_records):
+            if _matches_identity_keys(rec.get("chat_name") or "", rec.get("username") or "", existing):
+                self._checked.add(idx)
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -364,15 +427,18 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.query_var = tk.StringVar()
         self.query_var.trace_add("write", lambda *_: self._refresh())
         q_entry = ttk.Entry(top, textvariable=self.query_var)
-        q_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        q_entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
+        ttk.Button(top, text="全选当前", command=self._select_filtered).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(top, text="清空当前", command=self._clear_filtered).grid(row=0, column=3)
 
         body = ttk.Frame(self, padding=(12, 0, 12, 8))
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
 
-        cols = ("name", "kind", "count", "last_time", "missing_media", "est_range", "updated_at")
+        cols = ("checked", "name", "kind", "count", "last_time", "missing_media", "est_range", "updated_at")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("checked", text="选中")
         self.tree.heading("name", text="好友 / 群聊")
         self.tree.heading("kind", text="类型")
         self.tree.heading("count", text="已导出条数")
@@ -380,6 +446,7 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.tree.heading("missing_media", text="待补附件")
         self.tree.heading("est_range", text="「仅导出新增」预计范围")
         self.tree.heading("updated_at", text="上次操作")
+        self.tree.column("checked", width=52, anchor="center", stretch=False)
         self.tree.column("name", width=145, anchor="w")
         self.tree.column("kind", width=50, anchor="center")
         self.tree.column("count", width=85, anchor="e")
@@ -392,7 +459,10 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
-        self.tree.bind("<Double-1>", lambda _e: self._choose_incremental())
+        self.tree.bind("<ButtonRelease-1>", self._on_click_row)
+        self.tree.bind("<space>", self._toggle_focused)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<Return>", lambda _e: self._choose_incremental())
 
         btns = ttk.Frame(self, padding=(12, 4, 12, 12))
         btns.grid(row=2, column=0, sticky="ew")
@@ -403,36 +473,47 @@ class _ExportHistoryDialog(tk.Toplevel):
         ttk.Button(btns, text="预览聊天", command=self._preview).grid(row=0, column=2, padx=(0, 6))
         ttk.Button(btns, text="待下载清单", command=self._open_missing_report).grid(row=0, column=3, padx=(0, 6))
         ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=4, padx=(0, 6))
-        ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental).grid(row=0, column=5, padx=(0, 6))
+        self.choose_btn = ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental)
+        self.choose_btn.grid(row=0, column=5, padx=(0, 6))
         ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=6)
 
         self._refresh()
-        if self.filtered:
-            self.tree.selection_set("0")
+        if self.filtered_indices:
+            self.tree.selection_set(str(self.filtered_indices[0]))
         place_child_window(
             self,
             parent,
-            width=920,
+            width=980,
             height=500,
-            min_size=(740, 380),
+            min_size=(780, 380),
             modal=True,
         )
         q_entry.focus_set()
+
+    def _update_selection_ui(self):
+        self.count_lbl.configure(
+            text=f"显示 {len(self.filtered_indices)}/{len(self.all_records)} 条 ｜ 已勾选 {len(self._checked)} 项（点击行可多选，双击快捷续导）"
+        )
+        if len(self._checked) > 1:
+            self.choose_btn.configure(text=f"选中并续导新增 ({len(self._checked)})")
+        else:
+            self.choose_btn.configure(text="选中并续导新增")
 
     def _refresh(self):
         q = self.query_var.get().strip().casefold()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
-        if q:
-            self.filtered = [
-                r for r in self.all_records
-                if q in str(r.get("chat_name") or "").casefold()
-                or q in str(r.get("username") or "").casefold()
-            ]
-        else:
-            self.filtered = list(self.all_records)
+        self.filtered_indices.clear()
+        self.filtered = []
 
-        for idx, rec in enumerate(self.filtered):
+        for all_idx, rec in enumerate(self.all_records):
+            cname = str(rec.get("chat_name") or "")
+            uname = str(rec.get("username") or "")
+            if q and (q not in cname.casefold() and q not in uname.casefold()):
+                continue
+            self.filtered_indices.append(all_idx)
+            self.filtered.append(rec)
+
             est = estimate_incremental_window(rec)
             cnt = rec.get("message_count")
             cnt_str = f"{cnt:,}" if isinstance(cnt, int) else "—"
@@ -444,11 +525,13 @@ class _ExportHistoryDialog(tk.Toplevel):
                 mm_str = "⚠ 有待补项"
             else:
                 mm_str = "完整"
+            mark = "√" if all_idx in self._checked else ""
             self.tree.insert(
                 "",
                 "end",
-                iid=str(idx),
+                iid=str(all_idx),
                 values=(
+                    mark,
                     rec.get("chat_name") or rec.get("username") or "未知",
                     "群聊" if rec.get("is_group") else "私聊",
                     cnt_str,
@@ -458,22 +541,82 @@ class _ExportHistoryDialog(tk.Toplevel):
                     rec.get("updated_at") or "—",
                 ),
             )
-        self.count_lbl.configure(text=f"共 {len(self.filtered)}/{len(self.all_records)} 条历史记录（双击条目可直接续导新增）")
+        self._update_selection_ui()
+
+    def _toggle_idx(self, idx: int):
+        if idx < 0 or idx >= len(self.all_records):
+            return
+        if idx in self._checked:
+            self._checked.remove(idx)
+        else:
+            self._checked.add(idx)
+        mark = "√" if idx in self._checked else ""
+        vals = list(self.tree.item(str(idx), "values"))
+        if vals:
+            vals[0] = mark
+            self.tree.item(str(idx), values=vals)
+        self._update_selection_ui()
+
+    def _on_click_row(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        self._toggle_idx(int(row_id))
+
+    def _toggle_focused(self, _event=None):
+        sel = self.tree.selection()
+        if sel:
+            self._toggle_idx(int(sel[0]))
+
+    def _on_double_click(self, event=None):
+        row_id = self.tree.identify_row(event.y) if event is not None else None
+        if not row_id:
+            sel = self.tree.selection()
+            row_id = sel[0] if sel else None
+        if not row_id:
+            return
+        idx = int(row_id)
+        if not self._checked:
+            self._checked.add(idx)
+        self._choose_incremental()
+
+    def _select_filtered(self):
+        self._checked.update(self.filtered_indices)
+        self._refresh()
+
+    def _clear_filtered(self):
+        for idx in self.filtered_indices:
+            self._checked.discard(idx)
+        self._refresh()
 
     def _current(self) -> dict | None:
         sel = self.tree.selection()
-        if not sel:
-            return None
-        idx = int(sel[0])
-        if 0 <= idx < len(self.filtered):
-            return self.filtered[idx]
+        if sel:
+            idx = int(sel[0])
+            if 0 <= idx < len(self.all_records):
+                return self.all_records[idx]
+        if len(self._checked) == 1:
+            idx = next(iter(self._checked))
+            if 0 <= idx < len(self.all_records):
+                return self.all_records[idx]
         return None
 
     def _choose_incremental(self):
-        rec = self._current()
-        if rec is None:
+        indices = sorted(self._checked)
+        if not indices:
+            sel = self.tree.selection()
+            if sel:
+                idx = int(sel[0])
+                if 0 <= idx < len(self.all_records):
+                    indices = [idx]
+        if not indices:
             return
-        self.selected_for_incremental = rec
+        self.selected_records = [
+            self.all_records[i] for i in indices if 0 <= i < len(self.all_records)
+        ]
+        self.selected_for_incremental = (
+            self.selected_records[0] if len(self.selected_records) == 1 else None
+        )
         self.destroy()
 
     def _open_ai_file(self):
@@ -592,7 +735,7 @@ class App(tk.Tk):
 
         ttk.Label(
             pad,
-            text="支持私聊与群聊。可下拉快速选择历史好友，或点“选择会话…”/“导出记录…”挑选。",
+            text="支持私聊与群聊。可下拉单选历史好友，或点“选择会话(多选)…”/“导出记录…”勾选多个对话一起导出。",
         ).grid(row=2, column=0, sticky="w", pady=(2, 10))
 
         row = ttk.Frame(pad)
@@ -613,13 +756,13 @@ class App(tk.Tk):
 
         self.pick_chat_btn = ttk.Button(
             row,
-            text="选择会话…",
+            text="选择会话(多选)…",
             command=self.open_chat_picker,
         )
         self.pick_chat_btn.grid(row=0, column=2, padx=(0, 6))
         _ToolTip(
             self.pick_chat_btn,
-            "打开微信会话列表，可单选或多选多个好友/群聊，一起导出或一键加入定时自动导出。",
+            "打开微信会话列表，可单选或多选多个好友/群聊（支持一键勾选定时列表），一起导出或加入定时自动导出。",
         )
 
         self.history_btn = ttk.Button(
@@ -630,14 +773,14 @@ class App(tk.Tk):
         self.history_btn.grid(row=0, column=3, padx=(0, 6))
         _ToolTip(
             self.history_btn,
-            "查看所有已导出过的聊天、条数和上次导到的日期，双击即可续导新增消息。",
+            "查看所有已导出过的聊天、条数和上次导到的日期，支持单选或多选批量续导新增消息。",
         )
 
         self.export_btn = ttk.Button(row, text="导出当前会话", command=self.start_export)
         self.export_btn.grid(row=0, column=4)
         _ToolTip(
             self.export_btn,
-            "导出左侧输入或选中的好友/群聊（支持在「选择会话…」里多选多个会话一起导出），时间范围由下方「导出范围」决定。",
+            "导出左侧输入或选中的好友/群聊（支持在「选择会话(多选)…」或「导出记录…」里多选多个会话一起导出），时间范围由下方「导出范围」决定。",
         )
 
         self.export_all_btn = ttk.Button(
@@ -651,12 +794,80 @@ class App(tk.Tk):
             "忽略左侧输入框，将微信里所有聊过天的好友和群聊一次性全部批量导出（耗时较长，请按需使用）。",
         )
 
+        selection_area = ttk.Frame(pad)
+        selection_area.grid(row=4, column=0, sticky="ew", pady=(4, 6))
+        selection_area.grid_columnconfigure(0, weight=1)
+
         self.history_status_label = ttk.Label(
-            pad,
+            selection_area,
             text="历史记录：正在检查…",
             foreground="#4b5563",
         )
-        self.history_status_label.grid(row=4, column=0, sticky="w", pady=(4, 6))
+        self.history_status_label.grid(row=0, column=0, sticky="w")
+
+        self.multi_sel_frame = ttk.LabelFrame(
+            selection_area,
+            text="已选导出会话清单",
+            padding=(8, 6),
+        )
+        self.multi_sel_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.multi_sel_frame.grid_columnconfigure(0, weight=1)
+
+        mbar = ttk.Frame(self.multi_sel_frame)
+        mbar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.multi_add_btn = ttk.Button(
+            mbar, text="增减会话…", command=self.open_chat_picker
+        )
+        self.multi_add_btn.pack(side="left", padx=(0, 6))
+        self.multi_load_sched_btn = ttk.Button(
+            mbar, text="载入定时列表", command=self.load_scheduled_chats_into_selection
+        )
+        self.multi_load_sched_btn.pack(side="left", padx=(0, 6))
+        self.multi_remove_btn = ttk.Button(
+            mbar, text="移除选中", command=self._remove_selected_from_multi
+        )
+        self.multi_remove_btn.pack(side="left", padx=(0, 6))
+        self.multi_clear_btn = ttk.Button(
+            mbar, text="清空多选", command=self._clear_multi_selection
+        )
+        self.multi_clear_btn.pack(side="left")
+        ttk.Label(
+            mbar,
+            text="支持 Delete 键移除，重启自动记住",
+            foreground="#6b7280",
+        ).pack(side="right")
+
+        mtree_wrap = ttk.Frame(self.multi_sel_frame)
+        mtree_wrap.grid(row=1, column=0, sticky="ew")
+        mtree_wrap.grid_columnconfigure(0, weight=1)
+        self.multi_sel_tree = ttk.Treeview(
+            mtree_wrap,
+            columns=("kind", "name", "username", "status"),
+            show="headings",
+            selectmode="extended",
+            height=4,
+        )
+        self.multi_sel_tree.heading("kind", text="类型")
+        self.multi_sel_tree.heading("name", text="备注 / 群名称")
+        self.multi_sel_tree.heading("username", text="微信 ID")
+        self.multi_sel_tree.heading("status", text="历史状态")
+        self.multi_sel_tree.column("kind", width=56, anchor="center", stretch=False)
+        self.multi_sel_tree.column("name", width=220, anchor="w")
+        self.multi_sel_tree.column("username", width=185, anchor="w")
+        self.multi_sel_tree.column("status", width=190, anchor="w")
+        mys = ttk.Scrollbar(mtree_wrap, orient="vertical", command=self.multi_sel_tree.yview)
+        self.multi_sel_tree.configure(yscrollcommand=mys.set)
+        self.multi_sel_tree.grid(row=0, column=0, sticky="ew")
+        mys.grid(row=0, column=1, sticky="ns")
+        self.multi_sel_tree.bind(
+            "<Delete>",
+            lambda _e: self._remove_selected_from_multi(from_key=True),
+        )
+        self.multi_sel_tree.bind(
+            "<BackSpace>",
+            lambda _e: self._remove_selected_from_multi(from_key=True),
+        )
+        self.multi_sel_frame.grid_remove()
 
         outrow = ttk.Frame(pad)
         outrow.grid(row=5, column=0, sticky="ew", pady=(4, 8))
@@ -1017,6 +1228,7 @@ class App(tk.Tk):
         self._recent_chats = list(self._settings.get("recent_chats") or [])
         self._history_records: list[dict] = []
         self._history_by_name: dict[str, dict] = {}
+        self._history_by_username: dict[str, dict] = {}
         self._recent_by_name: dict[str, dict] = {}
         self._history_refresh_job = None
         self._seen_schedule_keys: set[tuple[str, str, str]] = set()
@@ -1031,6 +1243,9 @@ class App(tk.Tk):
         self._load_initial_schedule_logs()
         self._refresh_daily_health_banner()
         self._refresh_history_and_combo()
+        saved_multi = list(self._settings.get("last_selected_chats") or [])
+        if len(saved_multi) > 1:
+            self._set_selected_contacts(saved_multi)
         self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         saved_main_bounds = (self._settings.get("window_bounds") or {}).get("main")
@@ -1118,10 +1333,14 @@ class App(tk.Tk):
         records = list_export_history(out_root)
         self._history_records = records
         self._history_by_name = {}
+        self._history_by_username = {}
         for rec in records:
             cname = str(rec.get("chat_name") or "").strip()
             if cname:
                 self._history_by_name.setdefault(cname.casefold(), rec)
+            uname = str(rec.get("username") or "").strip()
+            if uname:
+                self._history_by_username.setdefault(uname, rec)
 
         self._recent_by_name = {}
         combo_values: list[str] = []
@@ -1186,7 +1405,112 @@ class App(tk.Tk):
                 self._suppress_name_reset = False
         self._update_current_history_banner()
 
+    def _selected_identity_keys(self) -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        for item in self.selected_contacts:
+            uname = str(item.get("username") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if uname:
+                keys.add(("u", uname))
+            if name:
+                keys.add(("n", name))
+                keys.add(("n", name.casefold()))
+        if not keys and self.selected_contact:
+            uname = str(self.selected_contact.get("username") or "").strip()
+            name = str(self.selected_contact.get("name") or "").strip()
+            if uname:
+                keys.add(("u", uname))
+            if name:
+                keys.add(("n", name))
+                keys.add(("n", name.casefold()))
+        if not keys:
+            typed = self.name_var.get().strip()
+            if typed:
+                keys.add(("n", typed))
+                keys.add(("n", typed.casefold()))
+        return keys
+
+    def _history_record_for_contact(self, item: dict) -> dict | None:
+        uname = str(item.get("username") or "").strip()
+        if uname and uname in self._history_by_username:
+            return self._history_by_username[uname]
+        cname = str(item.get("name") or "").strip()
+        if cname:
+            return self._history_by_name.get(cname.casefold())
+        return None
+
+    def _refresh_multi_sel_panel(self):
+        for iid in self.multi_sel_tree.get_children():
+            self.multi_sel_tree.delete(iid)
+        if len(self.selected_contacts) <= 1:
+            self.multi_sel_frame.grid_remove()
+            return
+        self.multi_sel_frame.configure(
+            text=f"已选导出会话清单（共 {len(self.selected_contacts)} 个，按顺序批量导出）"
+        )
+        for idx, item in enumerate(self.selected_contacts):
+            kind = "群聊" if item.get("is_group") else "私聊"
+            name = item.get("name") or item.get("username") or ""
+            uname = item.get("username") or "—"
+            rec = self._history_record_for_contact(item)
+            if rec:
+                last_t = str(rec.get("last_time_text") or "").strip()
+                hist_str = f"已导至 {last_t}" if last_t else "已导出"
+            else:
+                hist_str = "首次全量建档"
+            self.multi_sel_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(kind, name, uname, hist_str),
+            )
+        self.multi_sel_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+
+    def _remove_selected_from_multi(self, from_key: bool = False):
+        sel = sorted((int(i) for i in self.multi_sel_tree.selection()), reverse=True)
+        if not sel:
+            if not from_key:
+                messagebox.showinfo(APP_TITLE, "请先在清单中选中要移除的会话。", parent=self)
+            return
+        remove_set = set(sel)
+        remaining = [
+            item for idx, item in enumerate(self.selected_contacts) if idx not in remove_set
+        ]
+        self._set_selected_contacts(remaining)
+        if not remaining:
+            self._suppress_name_reset = True
+            try:
+                self.name_var.set("")
+            finally:
+                self._suppress_name_reset = False
+        self._save_current_settings()
+
+    def _clear_multi_selection(self):
+        self._set_selected_contacts([])
+        self._suppress_name_reset = True
+        try:
+            self.name_var.set("")
+        finally:
+            self._suppress_name_reset = False
+        self._save_current_settings()
+        self.log("已清空多选会话列表。")
+
+    def load_scheduled_chats_into_selection(self):
+        cfg = load_schedule()
+        chats = list(cfg.get("chats") or [])
+        if not chats:
+            messagebox.showinfo(
+                APP_TITLE,
+                "定时导出列表目前为空。\n\n请先点左下角「定时自动导出…」添加好友或群聊。",
+                parent=self,
+            )
+            return
+        self._set_selected_contacts(chats)
+        self._save_current_settings()
+        self.log(f"已载入定时导出列表中的 {len(self.selected_contacts)} 个会话。")
+
     def _update_current_history_banner(self):
+        self._refresh_multi_sel_panel()
         if len(self.selected_contacts) > 1:
             names = "、".join(c["name"] for c in self.selected_contacts[:4])
             more = " 等" if len(self.selected_contacts) > 4 else ""
@@ -1275,6 +1599,7 @@ class App(tk.Tk):
                 "out_dir": self.out_var.get().strip(),
                 "db_dir": self.db_dir_var.get().strip(),
                 "last_chat_name": "" if len(self.selected_contacts) > 1 else self.name_var.get().strip(),
+                "last_selected_chats": list(self.selected_contacts) if len(self.selected_contacts) > 1 else [],
                 "images": self.images_var.get(),
                 "files": self.files_var.get(),
                 "voices": self.voices_var.get(),
@@ -1354,38 +1679,51 @@ class App(tk.Tk):
             self._history_records,
             on_preview=lambda jp: open_chat_preview(self, jp),
             on_open_path=self._open_local_path,
+            existing_keys=self._selected_identity_keys(),
         )
         self.wait_window(dlg)
-        rec = dlg.selected_for_incremental
-        if rec is not None:
-            cname = rec.get("chat_name") or rec.get("username") or ""
-            self._suppress_name_reset = True
-            try:
-                self.name_var.set(cname)
-            finally:
-                self._suppress_name_reset = False
-            if rec.get("username"):
-                item = {
+        selected_recs = list(getattr(dlg, "selected_records", None) or [])
+        if not selected_recs and dlg.selected_for_incremental is not None:
+            selected_recs = [dlg.selected_for_incremental]
+        if selected_recs:
+            contacts: list[dict] = []
+            for rec in selected_recs:
+                cname = rec.get("chat_name") or rec.get("username") or ""
+                contacts.append({
                     "name": cname,
-                    "username": rec["username"],
+                    "username": rec.get("username") or "",
                     "is_group": bool(rec.get("is_group")),
-                }
-                self.selected_contact = item
-                self.selected_contacts = [dict(item)]
-            else:
+                })
+            self._set_selected_contacts(contacts)
+            if len(contacts) == 1 and not contacts[0]["username"]:
                 self.selected_contact = None
                 self.selected_contacts = []
-            self.export_btn.configure(text="导出当前会话")
             self.scope_panel.set_mode("incremental")
-            self._remember_chat(cname, rec.get("username") or "", bool(rec.get("is_group")))
+            for c in reversed(contacts):
+                self._recent_chats = record_recent_chat(
+                    self._recent_chats,
+                    name=c["name"],
+                    username=c["username"],
+                    is_group=c["is_group"],
+                )
+            self._save_current_settings()
             self._refresh_history_and_combo()
-            self.log(f"已从导出记录选中「{cname}」并保持「自动增量」，点击「导出当前会话」即可续导新增。")
+            if len(contacts) == 1:
+                self.log(
+                    f"已从导出记录选中「{contacts[0]['name']}」并保持「自动增量」，点击「导出当前会话」即可续导新增。"
+                )
+            else:
+                names = "、".join(c["name"] for c in contacts[:5])
+                more = " 等" if len(contacts) > 5 else ""
+                self.log(
+                    f"已从导出记录多选 {len(contacts)} 个会话（{names}{more}）并保持「自动增量」，点击「导出选中会话 ({len(contacts)})」即可批量续导。"
+                )
 
     def show_feature_help(self):
         messagebox.showinfo(
             "功能说明",
             "1. 好友快速选择、多选与导出记录：\n"
-            "   点「选择会话…」支持勾选多个好友/群聊一起导出，也可在「定时自动导出…」里一键加入定时；「导出记录…」可查看历史导出并续导新增。\n\n"
+            "   点「选择会话(多选)…」或「导出记录…」均可勾选多个好友/群聊一起导出（支持一键勾选/载入定时列表）；多选后主界面会显示已选会话清单并自动记忆。\n\n"
             "2. 双模式定时自动导出：\n"
             "   支持「每日固定时间」与「按频率间隔（每 1/2/3/4/6/8/12 小时）」独立开关；消息库无变化时自动快速跳过并折叠空转日志。\n\n"
             "3. 自动增量（默认）：\n"
@@ -1859,6 +2197,13 @@ class App(tk.Tk):
         self.pick_chat_btn.configure(state="disabled")
         self.history_btn.configure(state="disabled")
         self.clear_cache_btn.configure(state="disabled")
+        for btn in (
+            self.multi_add_btn,
+            self.multi_load_sched_btn,
+            self.multi_remove_btn,
+            self.multi_clear_btn,
+        ):
+            btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.open_btn.configure(state="disabled")
         self.preview_btn.configure(state="disabled")
@@ -1873,6 +2218,13 @@ class App(tk.Tk):
         self.pick_chat_btn.configure(state="normal")
         self.history_btn.configure(state="normal")
         self.clear_cache_btn.configure(state="normal")
+        for btn in (
+            self.multi_add_btn,
+            self.multi_load_sched_btn,
+            self.multi_remove_btn,
+            self.multi_clear_btn,
+        ):
+            btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
         self._update_current_history_banner()
 
@@ -1880,7 +2232,7 @@ class App(tk.Tk):
         multi_targets = list(self.selected_contacts) if len(self.selected_contacts) > 1 else []
         name = self.name_var.get().strip()
         if not multi_targets and not name and self.selected_contact is None:
-            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名，或点击“选择会话…”。", parent=self)
+            messagebox.showwarning(APP_TITLE, "请输入好友备注名、昵称或群名，或点击“选择会话(多选)…”。", parent=self)
             return
 
         scope_error = self.scope_panel.validate()
@@ -2219,11 +2571,17 @@ class App(tk.Tk):
                     if not payload:
                         messagebox.showinfo(APP_TITLE, "没有发现可导出的本地会话。", parent=self)
                         continue
-                    existing = {
-                        ("u", x["username"]) if x.get("username") else ("n", x.get("name") or "")
-                        for x in self.selected_contacts
+                    existing = self._selected_identity_keys()
+                    scheduled = {
+                        _chat_identity_key(x.get("name") or "", x.get("username") or "")
+                        for x in (load_schedule().get("chats") or [])
                     }
-                    dlg = _ChatPickerDialog(self, payload, existing_keys=existing)
+                    dlg = _ChatPickerDialog(
+                        self,
+                        payload,
+                        existing_keys=existing,
+                        scheduled_keys=scheduled,
+                    )
                     self.wait_window(dlg)
                     if dlg.selected_list:
                         self._set_selected_contacts(dlg.selected_list)
