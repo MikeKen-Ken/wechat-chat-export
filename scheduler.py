@@ -622,6 +622,7 @@ def _format_run_detail(chats: list[dict] | None) -> str:
         return ""
     updated: list[str] = []
     failed: list[str] = []
+    missing_media: list[str] = []
     for item in chats:
         if not isinstance(item, dict):
             continue
@@ -634,6 +635,11 @@ def _format_run_detail(chats: list[dict] | None) -> str:
             raw_err = str(item.get("error") or "").strip().splitlines()
             err_line = (raw_err[0].strip()[:40] if raw_err else "失败") or "失败"
             failed.append(f"{name}({err_line})")
+        mm_cnt = int(item.get("missing_media_count") or 0)
+        if mm_cnt > 0:
+            mm_dates = item.get("missing_media_dates") or []
+            date_hint = f":{mm_dates[0]}{'等' if len(mm_dates) > 1 else ''}" if mm_dates else ""
+            missing_media.append(f"{name}({mm_cnt}项{date_hint})")
 
     parts: list[str] = []
     if updated:
@@ -641,6 +647,11 @@ def _format_run_detail(chats: list[dict] | None) -> str:
         if len(updated) > 8:
             head += f" 等{len(updated)}个"
         parts.append(f"更新：{head}")
+    if missing_media:
+        head = "、".join(missing_media[:5])
+        if len(missing_media) > 5:
+            head += f" 等{len(missing_media)}个"
+        parts.append(f"待补附件：{head}")
     if failed:
         head = "、".join(failed[:5])
         if len(failed) > 5:
@@ -1182,6 +1193,13 @@ def run_scheduled_export(
             detail = _format_run_detail(res.get("chats"))
             if detail:
                 _emit(detail)
+            total_missing_media = int(res.get("total_missing_media") or 0)
+            if total_missing_media > 0:
+                chats_mm = int(res.get("chats_with_missing_media") or 0)
+                _emit(
+                    f"待补下载附件提醒：{chats_mm} 个会话共有 {total_missing_media} 项附件未缓存到电脑，"
+                    "详情见各会话目录下的「待下载附件清单.txt」。"
+                )
             summary = (
                 f"完成：新增更新 {exported} 个会话（共 +{added_total} 条消息），"
                 f"无新增 {up_to_date} 个，跳过空/未找到 {skipped_empty} 个，失败 {failed} 个。"

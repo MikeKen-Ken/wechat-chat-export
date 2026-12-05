@@ -8,9 +8,9 @@ from tkinter import ttk
 from export_range import compute_preset_dates, parse_date_range
 
 _MODE_HINTS = {
-    "full": "全部记录：导出该会话全部消息（同时刷新增量断点基线）。",
+    "incremental": "自动增量（默认）：首次导出自动拉取全部历史并记住断点；再次导出仅抓取新增消息 + 手机同步补回的缺失天数 + 上次未下载成功的附件，按时间合并回原文件。",
     "range": "按日期范围：只导出指定起止日期（含）内的消息及附件，输出到独立 range_* 文件夹。",
-    "incremental": "仅导出新增：只提取上次断点之后的新消息及附件，直接追加更新到原聊天文件，不新建子文件夹。",
+    "full": "强制全部重导：忽略增量断点重新导出该会话全部消息（彻底重建或清理旧残留时使用；已导出的图片/语音缓存仍会自动复用）。",
 }
 
 
@@ -21,7 +21,7 @@ class ExportScopePanel(ttk.Frame):
         super().__init__(parent)
         self.grid_columnconfigure(0, weight=1)
 
-        self.mode_var = tk.StringVar(value="full")
+        self.mode_var = tk.StringVar(value="incremental")
         self.start_date_var = tk.StringVar()
         self.end_date_var = tk.StringVar()
 
@@ -30,9 +30,9 @@ class ExportScopePanel(ttk.Frame):
         ttk.Label(mode_row, text="导出范围：").pack(side="left")
 
         for label, value in (
-            ("全部记录", "full"),
+            ("自动增量（首次全量 / 续导新增）", "incremental"),
             ("按日期范围", "range"),
-            ("仅导出新增（增量）", "incremental"),
+            ("强制全部重导", "full"),
         ):
             ttk.Radiobutton(
                 mode_row,
@@ -75,13 +75,18 @@ class ExportScopePanel(ttk.Frame):
 
         self.hint_label = ttk.Label(
             self,
-            text=_MODE_HINTS["full"],
+            text=_MODE_HINTS["incremental"],
             foreground="#6b7280",
         )
         self.hint_label.grid(row=2, column=0, sticky="w", pady=(4, 0))
 
         self._incremental_custom_hint: str | None = None
         self._sync_state()
+
+    def set_mode(self, mode: str):
+        if mode in _MODE_HINTS:
+            self.mode_var.set(mode)
+            self._sync_state()
 
     def set_incremental_hint(self, hint: str | None):
         self._incremental_custom_hint = (hint or "").strip() or None

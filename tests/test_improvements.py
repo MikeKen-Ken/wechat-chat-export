@@ -771,6 +771,133 @@ class ExternalGPUASRTests(unittest.TestCase):
             self.assertEqual(rec_holder[1], [("ok:0", None), ("ok:1", None)])
             self.assertIn("END_TAIL_MARKER", rec_holder[0].stderr_tail(400))
 
+    def test_clean_gpu_worker_env_strips_meipass_and_python_vars(self):
+        fake_env = {
+            "Path": r"C:\Users\demo\AppData\Local\Temp\_MEI00001c802;C:\Windows\System32;D:\cuda\bin",
+            "PYTHONPATH": r"C:\Temp\_MEI00001c802",
+            "PYTHONHOME": r"C:\Temp\_MEI00001c802",
+            "_MEIPASS2": r"C:\Temp\_MEI00001c802",
+            "TCL_LIBRARY": r"C:\Temp\_MEI00001c802\tcl",
+            "TK_LIBRARY": r"C:\Temp\_MEI00001c802\tk",
+            "LD_LIBRARY_PATH": r"/tmp/_MEI123",
+            "WECHATAUTO_KEYS_DIR": r"C:\Temp\keys",
+            "SYSTEMROOT": r"C:\Windows",
+        }
+        with patch.object(sys, "_MEIPASS", r"C:\Users\demo\AppData\Local\Temp\_MEI00001c802", create=True):
+            cleaned = asr_engine._clean_gpu_worker_env(fake_env)
+        for bad_key in ("PYTHONPATH", "PYTHONHOME", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "LD_LIBRARY_PATH", "WECHATAUTO_KEYS_DIR"):
+            self.assertNotIn(bad_key, cleaned)
+        self.assertNotIn("_MEI00001c802", cleaned["Path"])
+        self.assertIn(r"C:\Windows\System32", cleaned["Path"])
+        self.assertEqual(cleaned["PYTHONSAFEPATH"], "1")
+        self.assertEqual(cleaned["PYTHONUTF8"], "1")
+
+    def test_external_gpu_recognizer_uses_safe_path_flag_and_reports_hex_exit_code(self):
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mei_dir = root / "_MEI00009999"
+            mei_dir.mkdir(parents=True)
+            worker_in_mei = mei_dir / "gpu_asr_worker.py"
+            worker_in_mei.write_text("# dummy worker\n", encoding="utf-8")
+            staged_target = root / "appdata" / "runtime" / "gpu_asr_worker.py"
+
+            fake_proc = Mock()
+            fake_proc.stdin = io.StringIO()
+            fake_proc.stdout = io.StringIO("")
+            fake_proc.stderr = io.StringIO("")
+            fake_proc.poll.return_value = -1073741819  # 0xC0000005
+
+            with (
+                patch.object(asr_engine, "persistent_app_data_dir", return_value=root / "appdata"),
+                patch.object(asr_engine.subprocess, "Popen", return_value=fake_proc) as popen_mock,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    asr_engine.ExternalGPUASRRecognizer(
+                        "qwen3_asr_1_7b_gpu",
+                        Path("gpu_python.exe"),
+                        worker_in_mei,
+                        root / "models" / "Qwen3-ASR-1.7B",
+                    )
+
+            cmd = popen_mock.call_args.args[0]
+            self.assertIn("-P", cmd)
+            self.assertEqual(Path(cmd[cmd.index("-u") + 1]), staged_target)
+            self.assertTrue(staged_target.is_file())
+            msg = str(ctx.exception)
+            if os.name == "nt":
+                self.assertIn("0xC0000005", msg)
+
+    def test_lazy_asr_skips_recognizer_creation_when_all_voices_hit_cache(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            conn = sqlite3.connect(msg_db)
+            conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_self')")
+            conn.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (2, 'wxid_client')")
+            import hashlib
+            md5hex = hashlib.md5(b"wxid_client").hexdigest()
+            conn.execute(
+                f'CREATE TABLE "Msg_{md5hex}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{md5hex}" VALUES (1, 34, 101, 2, 1700000001, "", NULL, NULL, NULL, 10)'
+            )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "客户A"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": "cached_sha_1",
+                    "previewable": False,
+                }, None, ""
+
+            cache_key = asr_engine.make_asr_cache_key("cached_sha_1", "qwen3_asr_1_7b_gpu", "")
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", return_value=(root / "asr_cache.json", {cache_key: "缓存识别结果"})),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=AssertionError("ASR engine should stay lazy when all voices hit cache")),
+            ):
+                res = core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "客户A"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+
+            self.assertEqual(res["media_stats"]["voice_transcripts"], 1)
+            self.assertEqual(res["media_stats"]["voice_transcripts_cached"], 1)
+
     def test_build_gpu_asr_batches_duration_caps_and_padding_splits(self):
         core = load_core()
 

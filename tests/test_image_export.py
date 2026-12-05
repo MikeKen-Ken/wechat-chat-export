@@ -80,6 +80,57 @@ class ImageExportTests(unittest.TestCase):
         self.assertNotIn("_high", name)
         self.assertTrue(payload.startswith(b"\xff\xd8\xff"))
 
+    def test_existing_decrypted_image_is_reused_without_redecrypt(self):
+        md = Mock()
+        md.decrypt_image.return_value = b"\xff\xd8\xff" + b"jpeg-payload"
+        row = {"local_id": 7, "sort_seq": 99, "create_time": 1700000000}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            high = root / f"{IMAGE_HASH}_h.dat"
+            high.write_bytes(b"high")
+            out = root / "images"
+            image_index = {high.name.lower(): high}
+            with (
+                patch.object(self.core, "_resource_image_hash", return_value=IMAGE_HASH),
+                patch.object(self.core, "_find_plain_thumbnail", return_value=None),
+            ):
+                m1, r1 = self.core._write_image_from_row(
+                    object(), md, row, "wxid_target", image_index, out, ("0123456789abcdef", 0x88)
+                )
+                self.assertIsNone(r1)
+                self.assertEqual(md.decrypt_image.call_count, 1)
+
+                # 2nd call finds existing 99_7_high.jpg and skips decrypt_image.
+                m2, r2 = self.core._write_image_from_row(
+                    object(), md, row, "wxid_target", image_index, out, ("0123456789abcdef", 0x88)
+                )
+                self.assertIsNone(r2)
+                self.assertEqual(md.decrypt_image.call_count, 1)
+                self.assertEqual(m1["path"], m2["path"])
+
+    def test_existing_thumb_does_not_block_upgrade_to_high(self):
+        md = Mock()
+        md.decrypt_image.return_value = b"\xff\xd8\xff" + b"high-jpeg-payload"
+        row = {"local_id": 7, "sort_seq": 99, "create_time": 1700000000}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            high = root / f"{IMAGE_HASH}_h.dat"
+            high.write_bytes(b"high")
+            out = root / "images"
+            out.mkdir(parents=True)
+            (out / "99_7_thumb.jpg").write_bytes(b"\xff\xd8\xffthumb")
+            image_index = {high.name.lower(): high}
+            with (
+                patch.object(self.core, "_resource_image_hash", return_value=IMAGE_HASH),
+                patch.object(self.core, "_find_plain_thumbnail", return_value=None),
+            ):
+                m1, r1 = self.core._write_image_from_row(
+                    object(), md, row, "wxid_target", image_index, out, ("0123456789abcdef", 0x88)
+                )
+            self.assertIsNone(r1)
+            self.assertEqual(md.decrypt_image.call_count, 1)
+            self.assertTrue(m1["path"].endswith("99_7_high.jpg"))
+
 
 if __name__ == "__main__":
     unittest.main()

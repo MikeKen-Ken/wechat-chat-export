@@ -12,6 +12,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -601,6 +602,83 @@ def _subprocess_no_window_kwargs() -> dict:
 
 _ACTIVE_GPU_LOCK = threading.Lock()
 _ACTIVE_GPU_RECOGNIZERS: set[weakref.ReferenceType] = set()
+_PYI_POISON_ENV_KEYS = frozenset({
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "_MEIPASS2",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+    "LD_LIBRARY_PATH",
+    "WECHATAUTO_KEYS_DIR",
+})
+
+
+def _is_meipass_path(path_value: str | Path | None) -> bool:
+    if not path_value:
+        return False
+    raw = str(path_value).strip()
+    if not raw:
+        return False
+    norm = os.path.normcase(os.path.normpath(raw))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
+        if norm == mei_norm or norm.startswith(mei_norm + os.sep):
+            return True
+    parts = [p.lower() for p in Path(raw).parts]
+    return any(p.startswith("_mei") for p in parts)
+
+
+def _clean_gpu_worker_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip PyInstaller _MEI* PATH entries and parent Python env vars before spawning GPU worker."""
+    src = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    path_key = None
+    for k, v in src.items():
+        if k.upper() in _PYI_POISON_ENV_KEYS:
+            continue
+        cleaned[k] = v
+        if k.upper() == "PATH":
+            path_key = k
+
+    if path_key is not None:
+        kept_entries = [
+            entry
+            for entry in cleaned[path_key].split(os.pathsep)
+            if entry and not _is_meipass_path(entry)
+        ]
+        cleaned[path_key] = os.pathsep.join(kept_entries)
+
+    cleaned["PYTHONUTF8"] = "1"
+    cleaned["PYTHONIOENCODING"] = "utf-8"
+    cleaned["PYTHONSAFEPATH"] = "1"
+    return cleaned
+
+
+def _stage_gpu_worker_script(worker_script: Path) -> Path:
+    """Copy gpu_asr_worker.py out of PyInstaller _MEI* temp dir so python never adds _MEI* to sys.path[0]."""
+    script_path = Path(worker_script)
+    if not _is_meipass_path(script_path) or not script_path.is_file():
+        return script_path
+    staged = persistent_app_data_dir() / "runtime" / "gpu_asr_worker.py"
+    try:
+        payload = script_path.read_bytes()
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        if not staged.is_file() or staged.read_bytes() != payload:
+            tmp = staged.with_suffix(".py.tmp")
+            tmp.write_bytes(payload)
+            os.replace(tmp, staged)
+        return staged
+    except OSError:
+        return script_path
+
+
+def _format_exit_code(rc: int | None) -> str:
+    if rc is None:
+        return ""
+    if os.name == "nt" and (rc < 0 or rc > 0xFFFF):
+        return f"退出码 0x{rc & 0xFFFFFFFF:08X}"
+    return f"退出码 {rc}"
 
 
 def close_all_active_gpu_recognizers(*, force: bool = False) -> int:
@@ -655,20 +733,22 @@ class ExternalGPUASRRecognizer:
         self.vram_total_mb = 0
         self.vram_free_mb = 0
 
+        effective_script = _stage_gpu_worker_script(Path(worker_script))
         cmd = [
             str(python_exe),
+            "-P",
             "-X",
             "utf8",
             "-u",
-            str(worker_script),
+            str(effective_script),
             "--model-dir",
             str(model_dir),
             "--device",
             device,
         ]
-        child_env = dict(os.environ)
-        child_env["PYTHONUTF8"] = "1"
-        child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env = _clean_gpu_worker_env()
+        model_parent = Path(model_dir).parent
+        worker_cwd = str(model_parent) if model_parent.is_dir() else None
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -679,6 +759,7 @@ class ExternalGPUASRRecognizer:
             errors="replace",
             bufsize=1,
             env=child_env,
+            cwd=worker_cwd,
             **_subprocess_no_window_kwargs(),
         )
         # Continuously drain stderr & stdout in daemon threads to avoid deadlocks and support timeouts/cancel.
@@ -716,8 +797,20 @@ class ExternalGPUASRRecognizer:
             if not ready_line:
                 if self._stderr_thread is not None:
                     self._stderr_thread.join(timeout=1.5)
+                rc = self._proc.poll()
+                if rc is None:
+                    try:
+                        rc = self._proc.wait(timeout=1.5)
+                    except Exception:
+                        rc = self._proc.poll()
                 err_tail = self.stderr_tail(400)
-                raise RuntimeError(f"GPU 引擎启动失败：{err_tail or '无输出'}")
+                rc_text = _format_exit_code(rc)
+                detail_parts = [p for p in (rc_text, err_tail) if p]
+                detail_msg = "；".join(detail_parts) if detail_parts else "无输出"
+                hint = ""
+                if rc is not None and (rc & 0xFFFFFFFF) in (0xC0000005, 0xC0000409, 0xC0000135):
+                    hint = "（若同时开着游戏或高显存占用软件，可先关闭或切回 CPU 模型后重试）"
+                raise RuntimeError(f"GPU 引擎启动失败：{detail_msg}{hint}")
             info = json.loads(ready_line)
             if info.get("event") != "ready":
                 raise RuntimeError(info.get("error") or f"GPU 引擎返回异常：{info}")
@@ -947,13 +1040,21 @@ def create_local_asr_recognizer(
     if spec.get("backend") == "gpu_worker":
         py_exe = find_gpu_worker_python(gpu_engine_dir)
         worker_script = find_gpu_worker_script(runtime_resource_fn=runtime_resource_fn)
-        return ExternalGPUASRRecognizer(
-            mid,
-            py_exe,
-            worker_script,
-            model_dir,
-            hotwords=norm_hotwords,
-        )
+        last_exc = None
+        for attempt in range(2):
+            try:
+                return ExternalGPUASRRecognizer(
+                    mid,
+                    py_exe,
+                    worker_script,
+                    model_dir,
+                    hotwords=norm_hotwords,
+                )
+            except RuntimeError as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.5)
+        raise last_exc
 
     import sherpa_onnx
 

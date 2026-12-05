@@ -371,20 +371,22 @@ class _ExportHistoryDialog(tk.Toplevel):
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
 
-        cols = ("name", "kind", "count", "last_time", "est_range", "updated_at")
+        cols = ("name", "kind", "count", "last_time", "missing_media", "est_range", "updated_at")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
         self.tree.heading("name", text="好友 / 群聊")
         self.tree.heading("kind", text="类型")
         self.tree.heading("count", text="已导出条数")
         self.tree.heading("last_time", text="已导至时间")
+        self.tree.heading("missing_media", text="待补附件")
         self.tree.heading("est_range", text="「仅导出新增」预计范围")
         self.tree.heading("updated_at", text="上次操作")
-        self.tree.column("name", width=160, anchor="w")
-        self.tree.column("kind", width=55, anchor="center")
-        self.tree.column("count", width=90, anchor="e")
-        self.tree.column("last_time", width=145, anchor="center")
-        self.tree.column("est_range", width=230, anchor="w")
-        self.tree.column("updated_at", width=145, anchor="center")
+        self.tree.column("name", width=145, anchor="w")
+        self.tree.column("kind", width=50, anchor="center")
+        self.tree.column("count", width=85, anchor="e")
+        self.tree.column("last_time", width=135, anchor="center")
+        self.tree.column("missing_media", width=95, anchor="center")
+        self.tree.column("est_range", width=215, anchor="w")
+        self.tree.column("updated_at", width=135, anchor="center")
 
         vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
@@ -399,9 +401,10 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.count_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(btns, text="打开 AI 精简版", command=self._open_ai_file).grid(row=0, column=1, padx=(0, 6))
         ttk.Button(btns, text="预览聊天", command=self._preview).grid(row=0, column=2, padx=(0, 6))
-        ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=3, padx=(0, 6))
-        ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental).grid(row=0, column=4, padx=(0, 6))
-        ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=5)
+        ttk.Button(btns, text="待下载清单", command=self._open_missing_report).grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=4, padx=(0, 6))
+        ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental).grid(row=0, column=5, padx=(0, 6))
+        ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=6)
 
         self._refresh()
         if self.filtered:
@@ -433,6 +436,14 @@ class _ExportHistoryDialog(tk.Toplevel):
             est = estimate_incremental_window(rec)
             cnt = rec.get("message_count")
             cnt_str = f"{cnt:,}" if isinstance(cnt, int) else "—"
+            mm_cnt = rec.get("missing_media_count")
+            mm_days = rec.get("missing_media_days") or 0
+            if isinstance(mm_cnt, int) and mm_cnt > 0:
+                mm_str = f"⚠ {mm_cnt}项({mm_days}天)" if mm_days else f"⚠ {mm_cnt}项"
+            elif rec.get("missing_media_report_path"):
+                mm_str = "⚠ 有待补项"
+            else:
+                mm_str = "完整"
             self.tree.insert(
                 "",
                 "end",
@@ -442,6 +453,7 @@ class _ExportHistoryDialog(tk.Toplevel):
                     "群聊" if rec.get("is_group") else "私聊",
                     cnt_str,
                     rec.get("last_time_text") or "—",
+                    mm_str,
                     est["range_short"],
                     rec.get("updated_at") or "—",
                 ),
@@ -484,6 +496,16 @@ class _ExportHistoryDialog(tk.Toplevel):
         else:
             messagebox.showinfo("历史导出记录", "该会话目录下暂未找到 chat_full_parsed.json。", parent=self)
 
+    def _open_missing_report(self):
+        rec = self._current()
+        if not rec:
+            return
+        rp = rec.get("missing_media_report_path")
+        if rp and Path(rp).is_file():
+            self._on_open_path(Path(rp))
+        else:
+            messagebox.showinfo("历史导出记录", "该会话目前没有待补下载的附件（或尚未生成清单）。", parent=self)
+
     def _open_dir(self):
         rec = self._current()
         if not rec:
@@ -493,6 +515,33 @@ class _ExportHistoryDialog(tk.Toplevel):
             self._on_open_path(Path(cdir))
         else:
             messagebox.showinfo("历史导出记录", "该会话文件夹不存在或已被移动。", parent=self)
+
+
+def _format_missing_media_popup_note(
+    missing_summary: dict | None,
+    report_path: str | None,
+    gap_dates: list[str] | None,
+) -> str:
+    notes: list[str] = []
+    total_missing = int((missing_summary or {}).get("total_count") or 0)
+    if total_missing > 0:
+        day_n = int((missing_summary or {}).get("day_count") or 0)
+        lines = (missing_summary or {}).get("compact_lines") or []
+        bullet_lines = [f"• {ln}" for ln in lines[:4]]
+        if len(lines) > 4:
+            bullet_lines.append(f"• … 其余 {len(lines) - 4} 天详见清单文件")
+        rep_name = Path(report_path).name if report_path else "待下载附件清单.txt"
+        notes.append(
+            f"\n\n📌 待补下载附件提醒（共 {total_missing} 项，涉及 {day_n} 天）：\n"
+            + "\n".join(bullet_lines)
+            + f"\n请在电脑微信中按以上日期点开原图/文件/视频加载，完成后直接再点一次导出（默认自动增量）即可自动补齐。\n（完整明细已保存至：{rep_name}）"
+        )
+    if gap_dates:
+        notes.append(
+            f"\n\n💡 疑似空档日参考：{'、'.join(gap_dates)}"
+            "（该会话平时高频活跃但当天 0 条记录；若当天有聊天请先从手机同步到电脑再点导出，默认会自动补录）。"
+        )
+    return "".join(notes)
 
 
 class App(tk.Tk):
@@ -729,7 +778,8 @@ class App(tk.Tk):
         _ToolTip(
             retranscribe_cb,
             "平时请勿勾选（默认复用已识别好的缓存，秒出结果）。\n"
-            "只有刚修改了“专有词纠错”或换了识别模型、想把以前语音重听一遍时才勾选。",
+            "只有刚修改了“专有词纠错”或换了识别模型、想把以前语音重听一遍时才勾选；\n"
+            "在默认的「自动增量」+「覆盖旧导出」下也会自动重新识别已有语音并更新原文件。",
         )
 
         llm_row = ttk.Frame(pad)
@@ -781,14 +831,15 @@ class App(tk.Tk):
         overwrite_cb.pack(side="left")
         _ToolTip(
             overwrite_cb,
-            "默认勾选：重新导「全部记录」成功后会覆盖旧文件并自动清理遗留的 delta_*/range_* 文件夹；\n"
-            "「仅导出新增」也会直接追加更新原文件。\n"
-            "取消勾选：每次都会新建独立时间戳文件夹保留历史多份。",
+            "默认勾选（推荐）：\n"
+            "• 选「自动增量」时，首次会自动全量建档，之后会自动查漏并把新消息、手机同步补回的历史缺失天、补齐的附件直接按时间合并回原文件（不会丢已导出的老记录）；\n"
+            "• 选「强制全部重导」时，会用最新全量覆盖旧文件并自动清理遗留的 delta_*/range_* 文件夹。\n"
+            "取消勾选：后续增量或全量重导会新建独立时间戳文件夹保留多份快照。",
         )
 
         ttk.Label(
             pad,
-            text="提示：把鼠标停在选项上可查看说明；「仅导出新增」会直接追加更新原聊天文件，不新建文件夹。",
+            text="提示：把鼠标停在选项上可查看说明；默认已开启「自动增量」（首次全量、后续仅导新增并自动查漏补缺）。",
             foreground="#6b7280",
         ).grid(row=11, column=0, sticky="w", pady=(2, 2))
 
@@ -1161,7 +1212,7 @@ class App(tk.Tk):
             est = estimate_incremental_window(rec)
             if est["has_history"]:
                 self.history_status_label.configure(
-                    text=f"历史记录：{est['summary_text']} ｜ 「仅导出新增」预计：{est['range_short']}",
+                    text=f"历史记录：{est['summary_text']} ｜ 自动增量预计：{est['range_short']}",
                     foreground="#1d4ed8",
                 )
             else:
@@ -1325,11 +1376,10 @@ class App(tk.Tk):
                 self.selected_contact = None
                 self.selected_contacts = []
             self.export_btn.configure(text="导出当前会话")
-            self.scope_panel.mode_var.set("incremental")
-            self.scope_panel._sync_state()
+            self.scope_panel.set_mode("incremental")
             self._remember_chat(cname, rec.get("username") or "", bool(rec.get("is_group")))
             self._refresh_history_and_combo()
-            self.log(f"已从导出记录选中「{cname}」并切换到「仅导出新增」，点击「导出当前会话」即可只导新增。")
+            self.log(f"已从导出记录选中「{cname}」并保持「自动增量」，点击「导出当前会话」即可续导新增。")
 
     def show_feature_help(self):
         messagebox.showinfo(
@@ -1338,15 +1388,15 @@ class App(tk.Tk):
             "   点「选择会话…」支持勾选多个好友/群聊一起导出，也可在「定时自动导出…」里一键加入定时；「导出记录…」可查看历史导出并续导新增。\n\n"
             "2. 双模式定时自动导出：\n"
             "   支持「每日固定时间」与「按频率间隔（每 1/2/3/4/6/8/12 小时）」独立开关；消息库无变化时自动快速跳过并折叠空转日志。\n\n"
-            "2. 仅导出新增（增量）：\n"
-            "   只抓取上次之后的新消息及附件，直接追加更新到原来的 chat_full_for_llm.* 文件里，不再新建 delta_* 子文件夹；界面会预估本次日期范围。\n\n"
-            "3. 专有词纠错（仅 Qwen3-ASR 支持）：\n"
+            "3. 自动增量（默认）：\n"
+            "   未导出过的会话首次自动拉取全部历史并记住断点；再次导出只抓新消息、手机同步补回的缺失天数及未缓存附件，直接合并更新回原 chat_full_for_llm.* 文件；界面会预估本次日期范围。\n\n"
+            "4. 专有词纠错（仅 Qwen3-ASR 支持）：\n"
             "   填聊天里常出现的行业词/人名/游戏词，用逗号隔开（例如：公会战,合服,开新服），能明显减少语音转文字的同音错别字；不需要可留空。\n\n"
-            "4. 重新识别语音：\n"
+            "5. 重新识别语音：\n"
             "   平时不勾选（会直接复用历史缓存，几秒完成）；只有改了专有词或换了识别模型，想把旧语音重听一遍时才勾选。\n\n"
-            "5. 生成 AI 精简版 TXT & 长记录自动分段：\n"
+            "6. 生成 AI 精简版 TXT & 长记录自动分段：\n"
             "   默认已为您开启 AI 最佳实践：输出更省字数的 *_for_llm_compact.txt，并在超出 5 万字时在 ai_parts/ 下按整天日期自动拆分并生成「00_索引_发给AI先看这个.md」。\n\n"
-            "6. 覆盖旧导出（不留多份）：\n"
+            "7. 覆盖旧导出（不留多份）：\n"
             "   默认勾选。重导全部时会在新结果写入成功后清理旧的 delta_*/range_* 残留；取消勾选则每次新建独立文件夹保存多份快照。",
             parent=self,
         )
@@ -1924,9 +1974,18 @@ class App(tk.Tk):
             self._warn_wechat_not_running()
             return
 
+        start_date, end_date, incremental = self.scope_panel.get_options()
+        mode_name = "incremental" if incremental else ("range" if (start_date or end_date) else "full")
+        if incremental:
+            scope_desc = "当前范围：自动增量（未导过的会话首次全量建档，已导过的仅更新新增）"
+        elif start_date or end_date:
+            scope_desc = f"当前范围：按日期范围（{start_date or '不限'} 至 {end_date or '今天'}）"
+        else:
+            scope_desc = "当前范围：强制全部重导（将重新导出所有会话全部消息）"
+
         if not messagebox.askyesno(
             APP_TITLE,
-            "将导出本机所有能够从本地消息表可靠识别的私聊和群聊。\n\n"
+            f"将按「{scope_desc}」处理本机所有能够从本地消息表可靠识别的私聊和群聊。\n\n"
             "· 只处理实际存在本地消息表的会话，不把‘只加过好友’当成聊天；\n"
             "· 无法可靠反查 username 的消息表会跳过，不会猜测身份；\n"
             "· 每个会话使用由稳定 username 派生的固定目录，避免同名联系人串目录；\n"
@@ -1945,8 +2004,6 @@ class App(tk.Tk):
         if not self._check_media_ready(transcribe_voices):
             return
 
-        start_date, end_date, incremental = self.scope_panel.get_options()
-        mode_name = "incremental" if incremental else ("range" if (start_date or end_date) else "full")
         self._begin_export(kind="all", target="全部会话", mode=mode_name)
         self.log("开始导出全部聊天…")
         thread = threading.Thread(
@@ -2254,6 +2311,14 @@ class App(tk.Tk):
                             if payload.get("no_new_messages")
                             else "所选日期范围内没有符合条件的消息。"
                         )
+                        mm_summary = payload.get("missing_media_summary") or {}
+                        mm_note = _format_missing_media_popup_note(
+                            mm_summary,
+                            payload.get("missing_media_report"),
+                            payload.get("suspected_gap_dates"),
+                        )
+                        if payload.get("no_new_messages") and int(mm_summary.get("total_count") or 0) > 0:
+                            empty_msg = "没有发现新增或补录消息，但检测到仍有历史附件尚未下载到电脑。"
                         self._record_event(
                             category="manual_export",
                             action="export_single",
@@ -2266,6 +2331,7 @@ class App(tk.Tk):
                                 "scope": payload.get("scope_label") or "",
                                 "exported_chats": 0,
                                 "added_messages": 0,
+                                "missing_media_count": int(mm_summary.get("total_count") or 0),
                                 **({"duration_sec": dur} if dur is not None else {}),
                             },
                             output_dir=str(payload.get("output_dir") or ""),
@@ -2276,6 +2342,7 @@ class App(tk.Tk):
                             f"{empty_msg}\n\n"
                             f"会话：{payload['chat_name']}\n"
                             f"导出范围：{payload.get('scope_label') or '全部记录'}"
+                            f"{mm_note}"
                             f"{cleanup_note}",
                             parent=self,
                         )
@@ -2296,16 +2363,28 @@ class App(tk.Tk):
                     if asr_all_failed:
                         show_result = messagebox.showwarning
                     mode_lbl = payload.get("export_mode") or "full"
-                    added_n = int(payload.get("added_message_count", payload["message_count"]) or 0) if mode_lbl == "incremental" else int(payload.get("message_count") or 0)
+                    is_first_baseline = (
+                        mode_lbl == "incremental"
+                        and not payload.get("watermark_before")
+                        and not payload.get("merged_from_existing")
+                    )
+                    added_n = (
+                        int(payload.get("added_message_count", payload["message_count"]) or 0)
+                        if mode_lbl == "incremental"
+                        else int(payload.get("message_count") or 0)
+                    )
+                    if is_first_baseline:
+                        event_summary = f"手动导出「{payload.get('chat_name') or ''}」（首次全量建档）：共 {payload['message_count']} 条消息"
+                    elif mode_lbl == "incremental":
+                        event_summary = f"手动导出「{payload.get('chat_name') or ''}」（{payload.get('scope_label') or '自动增量'}）：新增 {added_n} 条（共 {payload['message_count']} 条）"
+                    else:
+                        event_summary = f"手动导出「{payload.get('chat_name') or ''}」（{payload.get('scope_label') or '全部记录'}）：共 {payload['message_count']} 条消息"
                     self._record_event(
                         category="manual_export",
                         action="export_single",
                         source="gui",
                         status="partial" if (asr_all_failed or not cleanup_ok) else "ok",
-                        summary=(
-                            f"手动导出「{payload.get('chat_name') or ''}」（{payload.get('scope_label') or '全部记录'}）："
-                            + (f"新增 {added_n} 条（共 {payload['message_count']} 条）" if mode_lbl == "incremental" else f"共 {payload['message_count']} 条消息")
-                        ),
+                        summary=event_summary,
                         metrics={
                             "mode": mode_lbl,
                             "scope": payload.get("scope_label") or "",
@@ -2358,11 +2437,28 @@ class App(tk.Tk):
                     if payload.get("chunk_files"):
                         extra_files.append(f"{len(payload['chunk_files'])} 个分段文件")
                     extra_note = f"（含 {'、'.join(extra_files)}）" if extra_files else ""
-                    if payload.get("export_mode") == "incremental":
-                        added_n = payload.get("added_message_count", payload["message_count"])
-                        count_line = f"本次新增：{added_n} 条（已追加至原文件，当前共 {payload['message_count']} 条）"
+                    if is_first_baseline:
+                        count_line = f"首次全量建档：{payload['message_count']} 条（已建立增量断点，下次自动仅导新增）"
+                    elif mode_lbl == "incremental" and payload.get("merged_from_existing"):
+                        added_n = int(payload.get("added_message_count", payload["message_count"]) or 0)
+                        backfill_n = int(payload.get("backfill_message_count") or 0)
+                        repaired_n = int(payload.get("repaired_media_count") or 0)
+                        extras = []
+                        if backfill_n > 0:
+                            extras.append(f"含历史补漏 {backfill_n} 条")
+                        if repaired_n > 0:
+                            extras.append(f"补齐附件/转写 {repaired_n} 条")
+                        extra_detail = f"{'，'.join(extras)}；" if extras else ""
+                        count_line = f"本次新增/补录：{added_n} 条（{extra_detail}已合并至原文件，当前共 {payload['message_count']} 条）"
+                    elif mode_lbl == "incremental":
+                        count_line = f"本次增量导出：{payload['message_count']} 条（已保存到独立增量文件夹）"
                     else:
                         count_line = f"消息数：{payload['message_count']}"
+                    mm_note = _format_missing_media_popup_note(
+                        payload.get("missing_media_summary"),
+                        payload.get("missing_media_report"),
+                        payload.get("suspected_gap_dates"),
+                    )
                     show_result(
                         APP_TITLE,
                         f"导出完成。\n\n"
@@ -2372,6 +2468,7 @@ class App(tk.Tk):
                         f"{scope_line}"
                         f"{media_line}\n\n"
                         f"已生成 TXT、Markdown 和 JSON{extra_note}。"
+                        f"{mm_note}"
                         f"{asr_warn_note}"
                         f"{cleanup_note}",
                         parent=self,
@@ -2453,6 +2550,25 @@ class App(tk.Tk):
                         if (cleanup_ok and payload.get("failed", 0) == 0)
                         else messagebox.showwarning
                     )
+                    missing_chat_lines = []
+                    for item in (payload.get("chats") or []):
+                        mm_cnt = int(item.get("missing_media_count") or 0)
+                        if mm_cnt <= 0:
+                            continue
+                        cname = item.get("name") or item.get("username") or "未命名"
+                        dates = item.get("missing_media_dates") or []
+                        date_str = f"（{ '、'.join(dates[:3]) }{' 等' if len(dates) > 3 else ''}）" if dates else ""
+                        missing_chat_lines.append(f"• {cname}：{mm_cnt} 项未缓存{date_str}")
+                    missing_block = ""
+                    if missing_chat_lines:
+                        shown_m = missing_chat_lines[:6]
+                        if len(missing_chat_lines) > 6:
+                            shown_m.append(f"… 共 {len(missing_chat_lines)} 个会话有待补下载附件")
+                        missing_block = (
+                            "\n\n📌 待补下载附件提醒（各会话目录下已生成「待下载附件清单.txt」）：\n"
+                            + "\n".join(shown_m)
+                            + "\n在电脑微信中按日期点开加载后，直接再点一次导出（默认自动增量）即可自动补齐。"
+                        )
                     show_result(
                         APP_TITLE,
                         "多会话导出完成。\n\n"
@@ -2463,6 +2579,7 @@ class App(tk.Tk):
                         f"失败：{payload['failed']}\n"
                         f"新增消息：{payload.get('total_added_messages', 0)} 条"
                         f"{detail_block}"
+                        f"{missing_block}"
                         f"{cleanup_note}",
                         parent=self,
                     )

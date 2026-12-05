@@ -2,15 +2,18 @@
 """Date-range filtering and incremental watermark planning for chat exports."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 WATERMARK_FILENAME = ".export_state.json"
+MISSING_MEDIA_REPORT_FILENAME = "待下载附件清单.txt"
 _DATE_FORMATS = (
     ("%Y-%m-%d %H:%M:%S", False),
     ("%Y-%m-%d %H:%M", False),
@@ -145,6 +148,31 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
+def _normalize_server_id(server_id) -> str:
+    if isinstance(server_id, bytes):
+        return json.dumps({"encoding": "hex", "value": server_id.hex()}, sort_keys=True)
+    if isinstance(server_id, dict):
+        return json.dumps(server_id, sort_keys=True)
+    if server_id not in (None, "", 0, "0"):
+        text = str(server_id).strip()
+        if text and text != "0":
+            return text
+    return ""
+
+
+def msg_dedup_key(msg: dict) -> tuple:
+    """Return a stable dedup key for both raw DB rows and parsed JSON messages."""
+    srv = _normalize_server_id(msg.get("server_id"))
+    if srv:
+        return ("srv", srv)
+    return (
+        "local",
+        _safe_int(msg.get("sort_seq")),
+        _safe_int(msg.get("local_id")),
+        str(msg.get("source_db") or msg.get("_db_rel") or ""),
+    )
+
+
 def row_cursor(row: dict) -> tuple[int, int, int]:
     """Return monotonic ordering tuple (sort_seq, local_id, create_ts) for a row."""
     return (
@@ -152,6 +180,42 @@ def row_cursor(row: dict) -> tuple[int, int, int]:
         _safe_int(row.get("local_id")),
         normalize_row_timestamp(row.get("create_time")) or 0,
     )
+
+
+def watermark_cursor(watermark: dict | None) -> tuple[int, int, int]:
+    """Return monotonic ordering tuple (last_sort_seq, last_local_id, last_create_time)."""
+    if not isinstance(watermark, dict):
+        return (0, 0, 0)
+    return (
+        _safe_int(watermark.get("last_sort_seq")),
+        _safe_int(watermark.get("last_local_id")),
+        _safe_int(watermark.get("last_create_time")),
+    )
+
+
+def merge_monotonic_watermark(
+    old_wm: dict | None,
+    new_wm: dict | None,
+    *,
+    message_count: int | None = None,
+    export_mode: str | None = None,
+    output_dir_name: str | None = None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Keep the newer cursor while updating metadata so backfills never roll back watermarks."""
+    if new_wm is None:
+        return old_wm
+    if old_wm and watermark_cursor(old_wm) >= watermark_cursor(new_wm):
+        merged = dict(old_wm)
+        merged["updated_at"] = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        if export_mode is not None:
+            merged["last_export_mode"] = export_mode
+        if message_count is not None:
+            merged["message_count"] = int(message_count)
+        if output_dir_name:
+            merged["output_dir_name"] = str(output_dir_name)
+        return merged
+    return new_wm
 
 
 def extract_watermark_from_row(
@@ -303,6 +367,207 @@ def filter_rows_incremental(rows: list[dict], watermark: dict | None) -> list[di
     return filtered
 
 
+def _is_after_watermark(row: dict, watermark: dict | None) -> bool:
+    if not watermark:
+        return True
+    last_seq = _safe_int(watermark.get("last_sort_seq"))
+    last_local = _safe_int(watermark.get("last_local_id"))
+    last_ts = _safe_int(watermark.get("last_create_time"))
+    seq, local_id, ts = row_cursor(row)
+    if last_seq > 0:
+        return (seq, local_id) > (last_seq, last_local)
+    return (ts, local_id) > (last_ts, last_local)
+
+
+def _low_type(t) -> int | None:
+    if isinstance(t, int) and t > 0xFFFF:
+        return t & 0xFF
+    return t
+
+
+def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
+    if not opts or not isinstance(old_msg, dict):
+        return False
+    lt = _low_type(row.get("local_type"))
+    old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+    media_failed = isinstance(old_media, dict) and old_media.get("available") is False
+
+    if lt == 3:
+        return bool(opts.get("images") and media_failed)
+    if lt == 49:
+        return bool(
+            opts.get("files")
+            and str(old_msg.get("content") or "").startswith("[文件]")
+            and media_failed
+        )
+    if lt in {43, 62}:
+        return bool(
+            opts.get("videos")
+            and media_failed
+            and (old_media or {}).get("source") != "finder_feed"
+        )
+    if lt == 34:
+        if opts.get("voices") and media_failed:
+            return True
+        if opts.get("transcribe"):
+            if opts.get("retranscribe"):
+                return True
+            old_tr = str(
+                old_msg.get("transcript") or (old_media or {}).get("transcript") or ""
+            ).strip()
+            if not old_tr and isinstance(old_media, dict):
+                return True
+    return False
+
+
+def load_exported_message_inventory(
+    base_chat_dir: Path,
+    *,
+    include_deltas: bool = False,
+) -> tuple[dict | None, dict[tuple, dict]]:
+    """Load existing chat_full_parsed.json (and optionally delta_*.json) into a dedup map."""
+    base_dir = Path(base_chat_dir)
+    full_data: dict | None = None
+    existing_map: dict[tuple, dict] = {}
+
+    full_json = base_dir / "chat_full_parsed.json"
+    if full_json.is_file():
+        try:
+            parsed = json.loads(full_json.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+            full_data = parsed
+            for msg in parsed["messages"]:
+                if isinstance(msg, dict):
+                    existing_map[msg_dedup_key(msg)] = msg
+
+    if include_deltas and base_dir.is_dir():
+        for delta_dir in sorted(base_dir.glob("delta_*")):
+            if not delta_dir.is_dir():
+                continue
+            cand = delta_dir / "chat_delta_parsed.json"
+            if not cand.is_file():
+                continue
+            try:
+                delta_data = json.loads(cand.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(delta_data, dict) and isinstance(delta_data.get("messages"), list):
+                for msg in delta_data["messages"]:
+                    if isinstance(msg, dict):
+                        existing_map[msg_dedup_key(msg)] = msg
+
+    return full_data, existing_map
+
+
+def classify_incremental_candidates(
+    index_rows: list[dict],
+    existing_map: dict[tuple, dict],
+    watermark: dict | None,
+    *,
+    retry_media_opts: dict | None = None,
+    date_range: DateRangeSpec | None = None,
+) -> dict:
+    """Partition DB index rows into missing (tail + historical backfill) and repair candidates."""
+    scoped_rows = (
+        filter_rows_by_date(index_rows, date_range)
+        if date_range is not None
+        else index_rows
+    )
+    missing_rows: list[dict] = []
+    repair_rows: list[dict] = []
+    repair_keys: set[tuple] = set()
+    backfill_count = 0
+    tail_new_count = 0
+    backfill_dates: Counter[str] = Counter()
+
+    for row in scoped_rows:
+        k = msg_dedup_key(row)
+        old_msg = existing_map.get(k)
+        if old_msg is None:
+            missing_rows.append(row)
+            if watermark and not _is_after_watermark(row, watermark):
+                backfill_count += 1
+                ts = normalize_row_timestamp(row.get("create_time"))
+                if ts:
+                    try:
+                        d_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                    except (OSError, OverflowError, ValueError):
+                        d_str = "未知日期"
+                else:
+                    d_str = "未知日期"
+                backfill_dates[d_str] += 1
+            else:
+                tail_new_count += 1
+        elif _needs_media_repair(row, old_msg, retry_media_opts):
+            repair_rows.append(row)
+            repair_keys.add(k)
+
+    return {
+        "missing_rows": missing_rows,
+        "repair_rows": repair_rows,
+        "repair_keys": repair_keys,
+        "backfill_count": backfill_count,
+        "backfill_dates": dict(sorted(backfill_dates.items())),
+        "tail_new_count": tail_new_count,
+    }
+
+
+def build_smart_diff_plan(
+    rows: list[dict],
+    *,
+    total_rows: int,
+    base_chat_dir: Path,
+    watermark_before: dict | None,
+    diff_info: dict,
+    date_range: DateRangeSpec | None = None,
+    end_date: str | None = None,
+    overwrite_existing: bool = True,
+    now: datetime | None = None,
+) -> ExportPlan:
+    """Build an ExportPlan from smart diff incremental results (tail + historical backfill)."""
+    ref_now = now or datetime.now()
+    backfill_n = int(diff_info.get("backfill_count") or 0)
+    tail_n = int(diff_info.get("tail_new_count") or 0)
+    repair_n = len(diff_info.get("repair_rows") or [])
+    day_cnt = len(diff_info.get("backfill_dates") or {})
+
+    parts = []
+    if backfill_n > 0:
+        parts.append(f"补漏 {day_cnt} 天共 {backfill_n} 条")
+    if tail_n > 0:
+        parts.append(f"新增 {tail_n} 条")
+    if repair_n > 0:
+        parts.append(f"重检缺失附件 {repair_n} 条")
+    detail = " + ".join(parts) if parts else "无新增或缺失"
+    if date_range is not None:
+        scope_label = f"智能增量（{detail}；日期 {_describe_date_range(date_range)}）"
+    else:
+        scope_label = f"智能增量（{detail}）"
+
+    if overwrite_existing:
+        target_dir = base_chat_dir
+        file_prefix = "chat_full"
+    else:
+        target_dir = _unique_delta_dir(base_chat_dir, ref_now)
+        file_prefix = "chat_delta"
+
+    return ExportPlan(
+        mode="incremental",
+        rows=list(rows),
+        total_rows=int(total_rows),
+        target_dir=target_dir,
+        file_prefix=file_prefix,
+        date_range=date_range,
+        watermark_before=watermark_before,
+        should_update_watermark=(end_date is None or not str(end_date).strip()),
+        scope_label=scope_label,
+        empty_reason=None if rows else "no_new_messages",
+        overwrite_existing=bool(overwrite_existing),
+    )
+
+
 def _slug_part(text: str) -> str:
     cleaned = re.sub(r"[^0-9A-Za-z_-]+", "-", text.strip().replace(":", "").replace(" ", "_"))
     return cleaned.strip("-_") or "bound"
@@ -386,7 +651,11 @@ def plan_export_scope(
             if date_range is not None
             else f"增量导出（{baseline_desc}）"
         )
-        if overwrite_existing:
+        has_existing_full = (
+            (base_chat_dir / "chat_full_parsed.json").exists()
+            or (base_chat_dir / "chat_full_for_llm.txt").exists()
+        )
+        if overwrite_existing or (watermark_before is None and not has_existing_full):
             target_dir = base_chat_dir
             file_prefix = "chat_full"
         else:
@@ -493,18 +762,242 @@ def _resolve_chat_artifacts(chat_dir: Path | None) -> dict:
             "compact_txt_path": None,
             "json_path": None,
             "ai_index_path": None,
+            "missing_media_report_path": None,
         }
     txt = chat_dir / "chat_full_for_llm.txt"
     compact = chat_dir / "chat_full_for_llm_compact.txt"
     js = chat_dir / "chat_full_parsed.json"
     ai_idx = chat_dir / "ai_parts" / "00_索引_发给AI先看这个.md"
+    missing_rep = chat_dir / MISSING_MEDIA_REPORT_FILENAME
     return {
         "chat_dir": str(chat_dir),
         "txt_path": str(txt) if txt.is_file() else None,
         "compact_txt_path": str(compact) if compact.is_file() else None,
         "json_path": str(js) if js.is_file() else None,
         "ai_index_path": str(ai_idx) if ai_idx.is_file() else None,
+        "missing_media_report_path": str(missing_rep) if missing_rep.is_file() else None,
     }
+
+
+_MEDIA_KIND_LABEL = {
+    "image": ("图片", "张"),
+    "file": ("文件", "个"),
+    "voice": ("语音", "条"),
+    "video": ("视频", "个"),
+}
+
+
+def summarize_missing_media(
+    messages: list[dict],
+    *,
+    enabled_kinds: set[str] | None = None,
+) -> dict:
+    """Group failed/undownloaded local attachments chronologically by date for user reminders."""
+    grouped: dict[str, list[dict]] = {}
+    by_kind_total: Counter[str] = Counter()
+
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        media = msg.get("media")
+        if not isinstance(media, dict) or media.get("available") is not False:
+            continue
+        if media.get("source") == "finder_feed":
+            continue
+        kind = str(media.get("kind") or "").strip()
+        if enabled_kinds is not None and kind not in enabled_kinds:
+            continue
+
+        time_full = str(msg.get("time") or "").strip()
+        date_str = time_full[:10] if len(time_full) >= 10 and time_full[4] == "-" and time_full[7] == "-" else "未知日期"
+        hhmm = time_full[11:16] if len(time_full) >= 16 else (time_full or "--:--")
+        kind_label, _unit = _MEDIA_KIND_LABEL.get(kind, ("附件", "个"))
+
+        detail = ""
+        if kind == "file":
+            raw_content = str(msg.get("content") or "").strip()
+            if raw_content.startswith("[文件]"):
+                detail = raw_content[len("[文件]") :].strip()
+            elif raw_content:
+                detail = raw_content
+
+        grouped.setdefault(date_str, []).append({
+            "date": date_str,
+            "time_hhmm": hhmm,
+            "time_full": time_full or date_str,
+            "sender": str(msg.get("sender") or "未知"),
+            "kind": kind,
+            "kind_label": kind_label,
+            "detail": detail,
+            "reason": str(media.get("reason") or "未在本地缓存找到"),
+        })
+        by_kind_total[kind] += 1
+
+    sorted_dates = sorted(k for k in grouped if k != "未知日期")
+    if "未知日期" in grouped:
+        sorted_dates.append("未知日期")
+
+    date_entries: list[dict] = []
+    compact_lines: list[str] = []
+    total_count = 0
+
+    for d_key in sorted_dates:
+        items = sorted(grouped[d_key], key=lambda x: x["time_full"])
+        total_count += len(items)
+        day_kinds: Counter[str] = Counter()
+        by_kind_items: dict[str, list[dict]] = {}
+        for it in items:
+            day_kinds[it["kind"]] += 1
+            by_kind_items.setdefault(it["kind"], []).append(it)
+
+        parts: list[str] = []
+        for kind in ("image", "file", "voice", "video"):
+            k_items = by_kind_items.get(kind)
+            if not k_items:
+                continue
+            label, unit = _MEDIA_KIND_LABEL[kind]
+            if kind == "file":
+                samples = [
+                    f"{x['detail']} {x['time_hhmm']}".strip() if x["detail"] else x["time_hhmm"]
+                    for x in k_items[:3]
+                ]
+            else:
+                samples = [x["time_hhmm"] for x in k_items[:3]]
+            suffix = " 等" if len(k_items) > 3 else ""
+            parts.append(f"{label} {len(k_items)} {unit}（{'、'.join(samples)}{suffix}）")
+        for kind, k_items in by_kind_items.items():
+            if kind in _MEDIA_KIND_LABEL:
+                continue
+            samples = [x["time_hhmm"] for x in k_items[:3]]
+            suffix = " 等" if len(k_items) > 3 else ""
+            parts.append(f"附件 {len(k_items)} 个（{'、'.join(samples)}{suffix}）")
+
+        compact_lines.append(f"{d_key}：{'、'.join(parts)}")
+        date_entries.append({
+            "date": d_key,
+            "count": len(items),
+            "by_kind": dict(day_kinds),
+            "items": items,
+        })
+
+    return {
+        "total_count": total_count,
+        "day_count": len(date_entries),
+        "by_kind": dict(by_kind_total),
+        "dates": date_entries,
+        "date_keys": sorted_dates,
+        "compact_lines": compact_lines,
+    }
+
+
+def write_or_cleanup_missing_media_report(
+    chat_dir: Path,
+    chat_name: str,
+    summary: dict,
+) -> Path | None:
+    """Write 待下载附件清单.txt when pending items exist, or delete it when resolved."""
+    report_path = Path(chat_dir) / MISSING_MEDIA_REPORT_FILENAME
+    total_count = int((summary or {}).get("total_count") or 0)
+    if total_count <= 0:
+        if report_path.exists():
+            try:
+                mode = report_path.stat().st_mode
+                if not (mode & stat.S_IWRITE):
+                    os.chmod(report_path, mode | stat.S_IWRITE)
+            except OSError:
+                pass
+            try:
+                report_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+    lines = [
+        f"待下载附件清单 — {chat_name}",
+        "=" * 60,
+        f"更新时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"待补齐总数：{total_count} 项（涉及 {summary.get('day_count', 0)} 天）",
+        "",
+        "【补齐步骤】",
+        "1. 在电脑版微信中打开当前会话，按下面列出的日期和时间点找到对应消息；",
+        "2. 点开查看原图 / 下载文件 / 播放视频或语音（让微信把文件缓存到电脑本机）；",
+        "3. 回到本工具，保持默认的「自动增量」与「覆盖旧导出」，点导出即可自动补齐并合并到原文件。",
+        "   （全部补齐后，本清单文件会自动删除）",
+        "",
+    ]
+    for d_entry in summary.get("dates") or []:
+        lines.append(f"---------- {d_entry['date']}（共 {d_entry['count']} 项）----------")
+        for it in d_entry.get("items") or []:
+            t_disp = it["time_full"][11:19] if len(it["time_full"]) >= 19 else it["time_hhmm"]
+            detail_part = f" | {it['detail']}" if it.get("detail") else ""
+            lines.append(
+                f"  [{t_disp}] {it['sender']} | {it['kind_label']}{detail_part} | {it['reason']}"
+            )
+        lines.append("")
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    if report_path.exists():
+        try:
+            mode = report_path.stat().st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(report_path, mode | stat.S_IWRITE)
+        except OSError:
+            pass
+    report_path.write_text("\n".join(lines), encoding="utf-8-sig", newline="\n")
+    return report_path
+
+
+def detect_recent_zero_message_gaps(
+    messages: list[dict],
+    *,
+    window_days: int = 30,
+    min_active_days: int = 10,
+    min_active_ratio: float = 0.70,
+    max_gap_days: int = 3,
+) -> list[str]:
+    """Detect suspicious 1..max_gap_days zero-message gaps in high-frequency daily chats."""
+    active_dates: set[date] = set()
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        t_str = str(msg.get("time") or "").strip()[:10]
+        if len(t_str) == 10 and t_str[4] == "-" and t_str[7] == "-":
+            try:
+                active_dates.add(date.fromisoformat(t_str))
+            except ValueError:
+                continue
+
+    if len(active_dates) < min_active_days:
+        return []
+
+    last_d = max(active_dates)
+    min_d = min(active_dates)
+    start_d = max(min_d, last_d - timedelta(days=max(1, window_days - 1)))
+    window_active = sorted(d for d in active_dates if start_d <= d <= last_d)
+    if len(window_active) < min_active_days:
+        return []
+
+    first_win = window_active[0]
+    span_days = (last_d - first_win).days + 1
+    if span_days <= 0 or (len(window_active) / span_days) < min_active_ratio:
+        return []
+
+    window_set = set(window_active)
+    gap_dates: list[str] = []
+    cur_run: list[date] = []
+    cur = first_win + timedelta(days=1)
+    while cur < last_d:
+        if cur not in window_set:
+            cur_run.append(cur)
+        else:
+            if 1 <= len(cur_run) <= max_gap_days:
+                gap_dates.extend(d.isoformat() for d in cur_run)
+            cur_run = []
+        cur += timedelta(days=1)
+    if 1 <= len(cur_run) <= max_gap_days:
+        gap_dates.extend(d.isoformat() for d in cur_run)
+
+    return gap_dates[-5:]
 
 
 def list_export_history(out_root: Path | str) -> list[dict]:
@@ -571,6 +1064,15 @@ def list_export_history(out_root: Path | str) -> list[dict]:
         last_time_text = str(wm.get("last_time_text") or hdr.get("last_time_text") or "").strip()
         updated_at = str(wm.get("updated_at") or hdr.get("updated_at") or "").strip()
         artifacts = _resolve_chat_artifacts(cdir)
+        raw_missing_cnt = wm.get("missing_media_count")
+        raw_missing_days = wm.get("missing_media_days")
+        if raw_missing_cnt is not None:
+            missing_cnt: int | None = int(raw_missing_cnt)
+        elif artifacts.get("missing_media_report_path"):
+            missing_cnt = None
+        else:
+            missing_cnt = 0
+        missing_days = int(raw_missing_days) if raw_missing_days is not None else 0
 
         records.append({
             "chat_name": chat_name,
@@ -579,6 +1081,8 @@ def list_export_history(out_root: Path | str) -> list[dict]:
             "message_count": int(msg_count) if msg_count is not None else None,
             "last_time_text": last_time_text,
             "updated_at": updated_at,
+            "missing_media_count": missing_cnt,
+            "missing_media_days": missing_days,
             **artifacts,
         })
 
@@ -602,6 +1106,8 @@ def list_export_history(out_root: Path | str) -> list[dict]:
             "message_count": hdr.get("message_count"),
             "last_time_text": last_time_text,
             "updated_at": updated_at,
+            "missing_media_count": None if artifacts.get("missing_media_report_path") else 0,
+            "missing_media_days": 0,
             **artifacts,
         })
 
@@ -633,8 +1139,10 @@ def estimate_incremental_window(record: dict | None, today: date | None = None) 
         return {
             "has_history": True,
             "summary_text": f"已导出 {count_str}",
-            "range_short": f"上次断点 ～ 今天 ({today_str})",
-            "incremental_hint": f"将仅提取上次断点之后至今天（{today_str}）的新增消息，并直接追加到原聊天文件。",
+            "range_short": f"上次断点 ～ 今天 ({today_str}) + 自动查漏",
+            "incremental_hint": (
+                f"将提取上次断点之后至今天（{today_str}）的新增消息，并自动查漏补齐手机同步回来的历史缺失天数与失败附件，合并回原文件。"
+            ),
         }
 
     try:
@@ -645,19 +1153,19 @@ def estimate_incremental_window(record: dict | None, today: date | None = None) 
 
     if delta_days == 0:
         span_desc = "今天以内的新增"
-        range_short = f"今天 ({today_str}) 断点之后"
+        range_short = f"今天 ({today_str}) 断点之后 + 自动查漏"
     elif delta_days is not None:
         span_desc = f"约 {delta_days} 天内新增"
-        range_short = f"{last_date_str} ～ {today_str}（约 {delta_days} 天）"
+        range_short = f"{last_date_str} ～ {today_str}（约 {delta_days} 天）+ 自动查漏"
     else:
         span_desc = "新增消息"
-        range_short = f"{last_date_str} ～ {today_str}"
+        range_short = f"{last_date_str} ～ {today_str} + 自动查漏"
 
     return {
         "has_history": True,
         "summary_text": f"已导出 {count_str}（截至 {last_time}）",
         "range_short": range_short,
         "incremental_hint": (
-            f"预计抓取：{last_time} 起 ～ 今天（{today_str}，{span_desc}），直接追加到原聊天文件。"
+            f"预计抓取：{last_time} 起 ～ 今天（{today_str}，{span_desc}），并自动识别手机同步补回的历史缺失天与失败附件，按时间合并回原文件。"
         ),
     }
