@@ -123,7 +123,13 @@ class MultiChatPickerDialog(tk.Toplevel):
             name = str(c.get("name") or "")
             uname = str(c.get("username") or "")
             kind = "群聊" if c.get("is_group") else "私聊"
-            if kw and (kw not in name.lower() and kw not in uname.lower() and kw not in kind):
+            members_text = " ".join(str(m) for m in (c.get("members") or []))
+            if kw and (
+                kw not in name.lower()
+                and kw not in uname.lower()
+                and kw not in kind
+                and kw not in members_text.lower()
+            ):
                 continue
             self._filtered_indices.append(idx)
             mark = "√" if idx in self._checked else ""

@@ -4174,6 +4174,198 @@ def _batch_message_hashes(db) -> set[str]:
     return hashes
 
 
+def _is_raw_chat_id_name(name: str | None, username: str) -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return True
+    uname = str(username or "").strip()
+    return bool(uname and clean.casefold() == uname.casefold())
+
+
+def _format_unnamed_group_name(
+    member_names: list[str],
+    total_count: int,
+    max_names: int = 3,
+) -> str:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in member_names:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(text)
+    if not deduped:
+        return ""
+    base = "、".join(deduped[:max_names])
+    if len(deduped) > max_names:
+        base += "等"
+    return f"{base} ({total_count})" if total_count > 0 else base
+
+
+def _load_unnamed_group_metadata(
+    conn,
+    target_rooms: set[str],
+    *,
+    self_username: str | None = None,
+    nick_lookup: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    if not target_rooms:
+        return {}
+    try:
+        tables = {
+            str(r[0]).casefold()
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+    except Exception:
+        return {}
+    if not {"chat_room", "chatroom_member", "contact"}.issubset(tables):
+        return {}
+
+    room_id_to_username: dict[int, str] = {}
+    try:
+        for rid, uname in conn.execute(
+            "SELECT id, username FROM chat_room WHERE username IS NOT NULL"
+        ):
+            clean_u = _identity_username(uname)
+            if clean_u and clean_u in target_rooms and rid is not None:
+                room_id_to_username[int(rid)] = clean_u
+    except Exception:
+        return {}
+
+    if not room_id_to_username:
+        return {}
+
+    has_name2id = "name2id" in tables
+    has_stranger = "stranger" in tables
+    nicks = nick_lookup or {}
+    self_key = str(self_username or "").strip().casefold()
+
+    room_buckets: dict[str, dict] = {}
+    room_ids = sorted(room_id_to_username.keys())
+    for start in range(0, len(room_ids), 400):
+        chunk = room_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        if has_name2id and has_stranger:
+            sql = (
+                "SELECT m.room_id, m.member_id, "
+                "COALESCE(NULLIF(c1.username, ''), NULLIF(c2.username, ''), NULLIF(n.username, ''), ''), "
+                "COALESCE(NULLIF(c1.remark, ''), NULLIF(c2.remark, ''), NULLIF(s.remark, ''), ''), "
+                "COALESCE(NULLIF(c1.nick_name, ''), NULLIF(c2.nick_name, ''), NULLIF(s.nick_name, ''), '') "
+                "FROM chatroom_member m "
+                "LEFT JOIN contact c1 ON c1.id = m.member_id "
+                "LEFT JOIN name2id n ON n.rowid = m.member_id "
+                "LEFT JOIN contact c2 ON c2.username = n.username "
+                "LEFT JOIN stranger s ON s.username = n.username "
+                f"WHERE m.room_id IN ({placeholders}) "
+                "ORDER BY m.room_id, m.rowid"
+            )
+        elif has_name2id:
+            sql = (
+                "SELECT m.room_id, m.member_id, "
+                "COALESCE(NULLIF(c1.username, ''), NULLIF(c2.username, ''), NULLIF(n.username, ''), ''), "
+                "COALESCE(NULLIF(c1.remark, ''), NULLIF(c2.remark, ''), ''), "
+                "COALESCE(NULLIF(c1.nick_name, ''), NULLIF(c2.nick_name, ''), '') "
+                "FROM chatroom_member m "
+                "LEFT JOIN contact c1 ON c1.id = m.member_id "
+                "LEFT JOIN name2id n ON n.rowid = m.member_id "
+                "LEFT JOIN contact c2 ON c2.username = n.username "
+                f"WHERE m.room_id IN ({placeholders}) "
+                "ORDER BY m.room_id, m.rowid"
+            )
+        else:
+            sql = (
+                "SELECT m.room_id, m.member_id, "
+                "COALESCE(NULLIF(c.username, ''), ''), "
+                "COALESCE(NULLIF(c.remark, ''), ''), "
+                "COALESCE(NULLIF(c.nick_name, ''), '') "
+                "FROM chatroom_member m "
+                "LEFT JOIN contact c ON c.id = m.member_id "
+                f"WHERE m.room_id IN ({placeholders}) "
+                "ORDER BY m.room_id, m.rowid"
+            )
+        try:
+            rows = conn.execute(sql, chunk).fetchall()
+        except Exception:
+            continue
+
+        for rid, mid, raw_mu, remark, nick in rows:
+            room_u = room_id_to_username.get(int(rid)) if rid is not None else None
+            if not room_u:
+                continue
+            bucket = room_buckets.setdefault(
+                room_u,
+                {"seen_members": set(), "all_names": [], "other_names": []},
+            )
+            mu = str(raw_mu or "").strip()
+            member_key = ("u", mu) if mu else ("id", str(mid))
+            if member_key in bucket["seen_members"]:
+                continue
+            bucket["seen_members"].add(member_key)
+
+            disp = str(remark or nick or "").strip()
+            if (not disp or (mu and disp.casefold() == mu.casefold())) and mu:
+                fallback = str(nicks.get(mu) or "").strip()
+                if fallback and fallback.casefold() != mu.casefold():
+                    disp = fallback
+            if disp and (not mu or disp.casefold() != mu.casefold()):
+                bucket["all_names"].append(disp)
+                if not (self_key and mu.casefold() == self_key):
+                    bucket["other_names"].append(disp)
+
+    result: dict[str, dict] = {}
+    for room_u, bucket in room_buckets.items():
+        total_count = len(bucket["seen_members"])
+        chosen = bucket["other_names"] or bucket["all_names"]
+        synth_name = _format_unnamed_group_name(chosen, total_count)
+        if synth_name:
+            result[room_u] = {
+                "name": synth_name,
+                "members": bucket["all_names"],
+                "member_count": total_count,
+            }
+    return result
+
+
+def _resolve_unnamed_group_names_from_db(
+    db,
+    target_rooms: set[str],
+    *,
+    self_username: str | None = None,
+    nick_lookup: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    if not target_rooms:
+        return {}
+    for item in getattr(db, "_db_files", []) or []:
+        if len(item) < 2:
+            continue
+        rel, path = item[0], item[1]
+        if Path(str(path)).name.casefold() != "contact.db":
+            continue
+        try:
+            conn = db._open(rel)
+        except Exception:
+            return {}
+        try:
+            return _load_unnamed_group_metadata(
+                conn,
+                target_rooms,
+                self_username=self_username,
+                nick_lookup=nick_lookup,
+            )
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return {}
+
+
 def _batch_chat_candidates(db, progress=None):
     """Resolve actual local message tables to stable private/group usernames."""
     def log(message):
@@ -4183,11 +4375,20 @@ def _batch_chat_candidates(db, progress=None):
     names = {}
     last_times = {}
     md5_to_username = {}
+    unnamed_group_meta: dict[str, dict] = {}
 
     try:
         nicks = db._nickname_index() or {}
     except Exception:
         nicks = {}
+
+    self_username = None
+    try:
+        self_username = _identity_username(
+            (db.get_self_info() or {}).get("username")
+        )
+    except Exception:
+        pass
 
     def add_username(raw_username, display=None, last_time=None):
         username = _identity_username(raw_username)
@@ -4195,10 +4396,17 @@ def _batch_chat_candidates(db, progress=None):
             return
         md5hex = hashlib.md5(username.encode("utf-8")).hexdigest()
         md5_to_username.setdefault(md5hex, username)
-        if display:
-            names.setdefault(username, str(display).strip())
+        clean_display = str(display or "").strip()
+        if clean_display and not _is_raw_chat_id_name(clean_display, username):
+            if username not in names or _is_raw_chat_id_name(names.get(username), username):
+                names[username] = clean_display
         else:
-            names.setdefault(username, nicks.get(username) or "")
+            cand = str(nicks.get(username) or "").strip()
+            if cand and not _is_raw_chat_id_name(cand, username):
+                if username not in names or _is_raw_chat_id_name(names.get(username), username):
+                    names[username] = cand
+            else:
+                names.setdefault(username, "")
         if last_time not in (None, ""):
             try:
                 last_times[username] = int(last_time)
@@ -4234,6 +4442,31 @@ def _batch_chat_candidates(db, progress=None):
                         )
                 except Exception:
                     pass
+                try:
+                    room_rows = conn.execute(
+                        "SELECT username FROM chat_room WHERE username IS NOT NULL"
+                    )
+                    for (room_u,) in room_rows:
+                        add_username(room_u, "")
+                except Exception:
+                    pass
+                unnamed_rooms = {
+                    u
+                    for u in md5_to_username.values()
+                    if u.casefold().endswith("@chatroom")
+                    and _is_raw_chat_id_name(names.get(u, ""), u)
+                }
+                if unnamed_rooms:
+                    resolved = _load_unnamed_group_metadata(
+                        conn,
+                        unnamed_rooms,
+                        self_username=self_username,
+                        nick_lookup=nicks,
+                    )
+                    for room_u, meta in resolved.items():
+                        unnamed_group_meta[room_u] = meta
+                        if meta.get("name"):
+                            names[room_u] = meta["name"]
             else:
                 try:
                     rows = conn.execute(
@@ -4256,14 +4489,6 @@ def _batch_chat_candidates(db, progress=None):
 
     hashes = _batch_message_hashes(db)
 
-    self_username = None
-    try:
-        self_username = _identity_username(
-            (db.get_self_info() or {}).get("username")
-        )
-    except Exception:
-        pass
-
     chats = []
     unresolved = 0
     for md5hex in hashes:
@@ -4276,11 +4501,15 @@ def _batch_chat_candidates(db, progress=None):
             continue
         if low in _BATCH_SPECIAL_EXACT or low.startswith(_BATCH_SPECIAL_PREFIXES):
             continue
+        display_name = names.get(username)
+        if _is_raw_chat_id_name(display_name, username):
+            display_name = nicks.get(username) or username
         chats.append({
             "username": username,
-            "name": names.get(username) or nicks.get(username) or username,
+            "name": display_name,
             "is_group": low.endswith("@chatroom"),
             "last_time": last_times.get(username),
+            "members": list((unnamed_group_meta.get(username) or {}).get("members") or []),
         })
 
     def priority(item):
@@ -4746,6 +4975,33 @@ def _export_selected_chats_impl(
     except Exception:
         nick_lookup = {}
 
+    self_username = None
+    try:
+        self_username = _identity_username(
+            (db.get_self_info() or {}).get("username")
+        )
+    except Exception:
+        pass
+
+    unnamed_target_rooms = {
+        contact["username"]
+        for _kw, contact, _disp_name, is_grp in normalized_targets
+        if contact is not None
+        and is_grp
+        and _is_raw_chat_id_name(contact.get("name"), contact["username"])
+        and _is_raw_chat_id_name(nick_lookup.get(contact["username"]), contact["username"])
+    }
+    unnamed_group_meta = (
+        _resolve_unnamed_group_names_from_db(
+            db,
+            unnamed_target_rooms,
+            self_username=self_username,
+            nick_lookup=nick_lookup,
+        )
+        if unnamed_target_rooms
+        else {}
+    )
+
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     index_cache: dict = {}
@@ -4765,8 +5021,14 @@ def _export_selected_chats_impl(
             if contact is not None:
                 uname = contact["username"]
                 resolved_name = str(contact.get("name") or "").strip()
-                if (not resolved_name or resolved_name == uname) and nick_lookup.get(uname):
-                    resolved_name = nick_lookup[uname]
+                if _is_raw_chat_id_name(resolved_name, uname):
+                    cand_nick = str(nick_lookup.get(uname) or "").strip()
+                    if cand_nick and not _is_raw_chat_id_name(cand_nick, uname):
+                        resolved_name = cand_nick
+                    else:
+                        synth = str((unnamed_group_meta.get(uname) or {}).get("name") or "").strip()
+                        if synth:
+                            resolved_name = synth
                 contact = {
                     "username": uname,
                     "name": resolved_name or uname,
