@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import psutil
 
+import ui_theme
 from app_config import load_settings, record_recent_chat, save_settings
 from asr_engine import (
     ASR_MODELS,
@@ -108,8 +109,8 @@ class _ToolTip:
             text=self.text,
             justify="left",
             wraplength=360,
-            background="#1f2937",
-            foreground="#f9fafb",
+            background=ui_theme.color("tooltip_bg"),
+            foreground=ui_theme.color("tooltip_fg"),
             relief="solid",
             borderwidth=1,
             padx=10,
@@ -270,10 +271,15 @@ class _ChatPickerDialog(tk.Toplevel):
         btns = ttk.Frame(self, padding=(12, 4, 12, 12))
         btns.grid(row=2, column=0, sticky="ew")
         btns.grid_columnconfigure(0, weight=1)
-        self.count_lbl = ttk.Label(btns, text="", foreground="#6b7280")
+        self.count_lbl = ttk.Label(btns, text="", foreground=ui_theme.color("muted"))
         self.count_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(btns, text="取消", command=self.destroy).grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(btns, text="确定选择", command=self._confirm).grid(row=0, column=2)
+        ttk.Button(
+            btns,
+            text="确定选择",
+            command=self._confirm,
+            style=ui_theme.accent_button_style(btns),
+        ).grid(row=0, column=2)
 
         self._refresh_filter()
         place_child_window(
@@ -467,13 +473,18 @@ class _ExportHistoryDialog(tk.Toplevel):
         btns = ttk.Frame(self, padding=(12, 4, 12, 12))
         btns.grid(row=2, column=0, sticky="ew")
         btns.grid_columnconfigure(0, weight=1)
-        self.count_lbl = ttk.Label(btns, text="", foreground="#6b7280")
+        self.count_lbl = ttk.Label(btns, text="", foreground=ui_theme.color("muted"))
         self.count_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(btns, text="打开 AI 精简版", command=self._open_ai_file).grid(row=0, column=1, padx=(0, 6))
         ttk.Button(btns, text="预览聊天", command=self._preview).grid(row=0, column=2, padx=(0, 6))
         ttk.Button(btns, text="待下载清单", command=self._open_missing_report).grid(row=0, column=3, padx=(0, 6))
         ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=4, padx=(0, 6))
-        self.choose_btn = ttk.Button(btns, text="选中并续导新增", command=self._choose_incremental)
+        self.choose_btn = ttk.Button(
+            btns,
+            text="选中并续导新增",
+            command=self._choose_incremental,
+            style=ui_theme.accent_button_style(btns),
+        )
         self.choose_btn.grid(row=0, column=5, padx=(0, 6))
         ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=6)
 
@@ -691,6 +702,9 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.withdraw()
+        # Pure visual layer (Win11 Fluent theme following Windows light/dark);
+        # fail-safe: falls back to the native look on any error.
+        ui_theme.apply_theme(self)
         self.title(APP_TITLE)
         self.minsize(860, 760)
 
@@ -728,7 +742,7 @@ class App(tk.Tk):
         self.wechat_status_lbl = tk.Label(
             pad,
             text="正在检测 Windows 微信运行状态…",
-            fg="#b45309",
+            fg=ui_theme.color("warn"),
             font=("Microsoft YaHei UI", 10, "bold"),
         )
         self.wechat_status_lbl.grid(row=1, column=0, sticky="w", pady=(8, 2))
@@ -776,7 +790,12 @@ class App(tk.Tk):
             "查看所有已导出过的聊天、条数和上次导到的日期，支持单选或多选批量续导新增消息。",
         )
 
-        self.export_btn = ttk.Button(row, text="导出当前会话", command=self.start_export)
+        self.export_btn = ttk.Button(
+            row,
+            text="导出当前会话",
+            command=self.start_export,
+            style=ui_theme.accent_button_style(row),
+        )
         self.export_btn.grid(row=0, column=4)
         _ToolTip(
             self.export_btn,
@@ -801,7 +820,7 @@ class App(tk.Tk):
         self.history_status_label = ttk.Label(
             selection_area,
             text="历史记录：正在检查…",
-            foreground="#4b5563",
+            foreground=ui_theme.color("secondary"),
         )
         self.history_status_label.grid(row=0, column=0, sticky="w")
 
@@ -834,7 +853,7 @@ class App(tk.Tk):
         ttk.Label(
             mbar,
             text="支持 Delete 键移除，重启自动记住",
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         ).pack(side="right")
 
         mtree_wrap = ttk.Frame(self.multi_sel_frame)
@@ -897,7 +916,7 @@ class App(tk.Tk):
         ttk.Label(
             dbrow,
             text="留空自动探测；点“选择”可列出本机发现的微信数据目录，也可手动浏览。",
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(2, 0))
 
         self.scope_panel = ExportScopePanel(pad)
@@ -1051,7 +1070,7 @@ class App(tk.Tk):
         ttk.Label(
             pad,
             text="提示：把鼠标停在选项上可查看说明；默认已开启「自动增量」（首次全量、后续仅导新增并自动查漏补缺）。",
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         ).grid(row=11, column=0, sticky="w", pady=(2, 2))
 
         ttk.Separator(pad).grid(row=12, column=0, sticky="ew", pady=8)
@@ -1074,7 +1093,7 @@ class App(tk.Tk):
             anchor="w",
             justify="left",
             wraplength=760,
-            fg="#374151",
+            fg=ui_theme.color("soft"),
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         self.daily_health_lbl.grid(row=0, column=0, sticky="ew", padx=(0, 8))
@@ -1101,6 +1120,7 @@ class App(tk.Tk):
             wrap="word",
             state="disabled",
         )
+        ui_theme.style_text_widget(self.status)
         status_scroll = ttk.Scrollbar(status_wrap, orient="vertical", command=self.status.yview)
         self.status.configure(yscrollcommand=status_scroll.set)
         self.status.grid(row=1, column=0, sticky="nsew")
@@ -1249,10 +1269,18 @@ class App(tk.Tk):
         self._refresh_wechat_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         saved_main_bounds = (self._settings.get("window_bounds") or {}).get("main")
+        # First launch only (no saved bounds): grow the default size so the
+        # themed controls aren't clipped. Saved window sizes are restored
+        # exactly as before, and classic mode keeps the original default.
+        default_w, default_h = 960, 880
+        if ui_theme.current_mode() != "classic":
+            default_w, default_h = ui_theme.fit_size_to_content(
+                pad, default_w, default_h, max_size=(1120, 980)
+            )
         place_main_window(
             self,
-            default_width=960,
-            default_height=880,
+            default_width=default_w,
+            default_height=default_h,
             saved_bounds=saved_main_bounds,
             min_size=(860, 760),
         )
@@ -1281,12 +1309,12 @@ class App(tk.Tk):
         if running:
             self.wechat_status_lbl.configure(
                 text="● 已检测到 Windows 微信正在运行，随时可以导出。",
-                fg="#15803d",
+                fg=ui_theme.color("ok"),
             )
         else:
             self.wechat_status_lbl.configure(
                 text="⚠ 未检测到正在运行的 Windows 微信：请先登录并保持微信在后台运行。",
-                fg="#b45309",
+                fg=ui_theme.color("warn"),
             )
 
     def _poll_wechat_status(self):
@@ -1516,7 +1544,7 @@ class App(tk.Tk):
             more = " 等" if len(self.selected_contacts) > 4 else ""
             self.history_status_label.configure(
                 text=f"已多选 {len(self.selected_contacts)} 个会话：{names}{more}（点「导出选中会话」一起导出，或在「定时自动导出…」一键加入定时）",
-                foreground="#1d4ed8",
+                foreground=ui_theme.color("accent"),
             )
             self.scope_panel.set_incremental_hint(None)
             ai_state = "disabled"
@@ -1528,7 +1556,7 @@ class App(tk.Tk):
         if not name:
             self.history_status_label.configure(
                 text=f"历史记录：当前目录共 {len(self._history_records)} 条导出记录（下拉“好友/群聊”或点“导出记录…”可快速选择）。",
-                foreground="#4b5563",
+                foreground=ui_theme.color("secondary"),
             )
             self.scope_panel.set_incremental_hint(None)
         else:
@@ -1537,12 +1565,12 @@ class App(tk.Tk):
             if est["has_history"]:
                 self.history_status_label.configure(
                     text=f"历史记录：{est['summary_text']} ｜ 自动增量预计：{est['range_short']}",
-                    foreground="#1d4ed8",
+                    foreground=ui_theme.color("accent"),
                 )
             else:
                 self.history_status_label.configure(
                     text=f"历史记录：尚未导出过“{name}”（首次将导出全部记录并建立增量断点）",
-                    foreground="#6b7280",
+                    foreground=ui_theme.color("muted"),
                 )
             self.scope_panel.set_incremental_hint(est["incremental_hint"])
 
@@ -1807,7 +1835,7 @@ class App(tk.Tk):
             info = summarize_events(recent)
             self.daily_health_lbl.configure(
                 text=info["headline"],
-                fg="#b91c1c" if info["has_alert"] else ("#15803d" if (info["scheduled_total"] or info["manual_total"]) else "#374151"),
+                fg=ui_theme.color("error") if info["has_alert"] else (ui_theme.color("ok") if (info["scheduled_total"] or info["manual_total"]) else ui_theme.color("soft")),
             )
         except Exception:
             pass

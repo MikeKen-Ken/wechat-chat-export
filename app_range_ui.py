@@ -5,6 +5,8 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+import ui_theme
+
 from export_range import compute_preset_dates, parse_date_range
 
 _MODE_HINTS = {
@@ -76,7 +78,7 @@ class ExportScopePanel(ttk.Frame):
         self.hint_label = ttk.Label(
             self,
             text=_MODE_HINTS["incremental"],
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         )
         self.hint_label.grid(row=2, column=0, sticky="w", pady=(4, 0))
 
@@ -98,9 +100,9 @@ class ExportScopePanel(ttk.Frame):
         self.start_entry.configure(state=entry_state)
         self.end_entry.configure(state=entry_state)
         if mode == "incremental" and self._incremental_custom_hint:
-            self.hint_label.configure(text=self._incremental_custom_hint, foreground="#1d4ed8")
+            self.hint_label.configure(text=self._incremental_custom_hint, foreground=ui_theme.color("accent"))
         else:
-            self.hint_label.configure(text=_MODE_HINTS.get(mode, ""), foreground="#6b7280")
+            self.hint_label.configure(text=_MODE_HINTS.get(mode, ""), foreground=ui_theme.color("muted"))
 
     def _apply_preset(self, preset: str):
         start_str, end_str = compute_preset_dates(preset)
