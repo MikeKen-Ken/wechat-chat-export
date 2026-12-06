@@ -9,6 +9,7 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
+import ui_theme
 from window_utils import place_child_window
 
 
@@ -79,8 +80,8 @@ class ChatPreview(tk.Toplevel):
             highlightthickness=0,
             relief="flat",
             background=bg,
-            foreground="black",
-            insertbackground="black",
+            foreground=ui_theme.color("text"),
+            insertbackground=ui_theme.color("text"),
             padx=22,
             pady=12,
             spacing1=0,
@@ -132,7 +133,7 @@ class ChatPreview(tk.Toplevel):
         self.text.tag_configure(
             "transcript",
             font=("Microsoft YaHei UI", 9),
-            foreground="#555555",
+            foreground=ui_theme.color("transcript"),
             lmargin1=16,
             lmargin2=16,
             spacing3=4,
@@ -248,7 +249,7 @@ class ChatPreview(tk.Toplevel):
             height=1,
             borderwidth=0,
             highlightthickness=0,
-            background="#B8B8B8",
+            background=ui_theme.color("divider"),
         )
         self.separator_widgets.append(line)
         self.embedded_widgets.append(line)

@@ -7,6 +7,8 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import ui_theme
+
 from app_log_ui import EventLogDialog
 from event_log import append_event
 from exporter_core import list_available_chats
@@ -96,10 +98,15 @@ class MultiChatPickerDialog(tk.Toplevel):
 
         btns = ttk.Frame(root)
         btns.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        self.count_label = ttk.Label(btns, text="", foreground="#4b5563")
+        self.count_label = ttk.Label(btns, text="", foreground=ui_theme.color("secondary"))
         self.count_label.pack(side="left")
         ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="确定添加", command=self._confirm).pack(side="right")
+        ttk.Button(
+            btns,
+            text="确定添加",
+            command=self._confirm,
+            style=ui_theme.accent_button_style(btns),
+        ).pack(side="right")
 
         self._filtered_indices: list[int] = []
         self._refresh_tree()
@@ -289,7 +296,7 @@ class ScheduleDialog(tk.Toplevel):
         ttk.Label(
             opt_box,
             text="说明：两个开关可单独或同时开启；无新消息时会自动快速跳过并折叠日志，需保持 PC 微信登录运行。",
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         ).pack(anchor="w", pady=(4, 0))
 
         list_box = ttk.LabelFrame(root, text="指定定时自动导出的好友与群聊", padding=10)
@@ -330,7 +337,12 @@ class ScheduleDialog(tk.Toplevel):
         self.run_now_btn.pack(side="left", padx=(0, 6))
         ttk.Button(bottom, text="查看运行日志", command=self._open_log).pack(side="left")
         ttk.Button(bottom, text="关闭", command=self.destroy).pack(side="right", padx=(6, 0))
-        self.save_btn = ttk.Button(bottom, text="保存并生效", command=self._save_and_apply)
+        self.save_btn = ttk.Button(
+            bottom,
+            text="保存并生效",
+            command=self._save_and_apply,
+            style=ui_theme.accent_button_style(bottom),
+        )
         self.save_btn.pack(side="right")
 
         self._sync_trigger_controls()

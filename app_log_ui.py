@@ -6,6 +6,8 @@ import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+import ui_theme
+
 from event_log import (
     event_log_dir,
     export_events_report,
@@ -80,7 +82,7 @@ class EventLogDialog(tk.Toplevel):
             justify="left",
             wraplength=880,
             font=("Microsoft YaHei UI", 10, "bold"),
-            fg="#1f2937",
+            fg=ui_theme.color("heading"),
         )
         self.today_label.grid(row=0, column=0, sticky="ew")
         summary_box.bind(
@@ -89,7 +91,7 @@ class EventLogDialog(tk.Toplevel):
             add="+",
         )
 
-        self.range_stat_label = ttk.Label(summary_box, text="", foreground="#4b5563")
+        self.range_stat_label = ttk.Label(summary_box, text="", foreground=ui_theme.color("secondary"))
         self.range_stat_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         # Filter bar
@@ -161,11 +163,11 @@ class EventLogDialog(tk.Toplevel):
         self.tree.column("quantity", width=130, anchor="center", stretch=False)
         self.tree.column("summary", width=450, anchor="w")
 
-        self.tree.tag_configure("error", foreground="#991b1b", background="#fef2f2")
-        self.tree.tag_configure("warning", foreground="#b45309", background="#fffbeb")
-        self.tree.tag_configure("updated", foreground="#15803d")
-        self.tree.tag_configure("idle", foreground="#6b7280")
-        self.tree.tag_configure("normal", foreground="#111827")
+        self.tree.tag_configure("error", foreground=ui_theme.color("error_strong"), background=ui_theme.color("error_bg"))
+        self.tree.tag_configure("warning", foreground=ui_theme.color("warn"), background=ui_theme.color("warn_bg"))
+        self.tree.tag_configure("updated", foreground=ui_theme.color("ok"))
+        self.tree.tag_configure("idle", foreground=ui_theme.color("muted"))
+        self.tree.tag_configure("normal", foreground=ui_theme.color("strong"))
 
         ys = ttk.Scrollbar(table_box, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ys.set)
@@ -186,6 +188,7 @@ class EventLogDialog(tk.Toplevel):
             state="disabled",
             font=("Microsoft YaHei UI", 9),
         )
+        ui_theme.style_text_widget(self.detail_text)
         d_scroll = ttk.Scrollbar(detail_box, orient="vertical", command=self.detail_text.yview)
         self.detail_text.configure(yscrollcommand=d_scroll.set)
         self.detail_text.grid(row=0, column=0, sticky="nsew")
@@ -204,7 +207,7 @@ class EventLogDialog(tk.Toplevel):
         ttk.Label(
             bottom,
             text="按月持久化保存（重启或清缓存不会清空）",
-            foreground="#6b7280",
+            foreground=ui_theme.color("muted"),
         ).pack(side="right")
 
         self._reload()
@@ -248,7 +251,7 @@ class EventLogDialog(tk.Toplevel):
         summary = summarize_events(recent_all)
         self.today_label.configure(
             text=summary["headline"],
-            fg="#b91c1c" if summary["has_alert"] else "#15803d",
+            fg=ui_theme.color("error") if summary["has_alert"] else ui_theme.color("ok"),
         )
 
         days = self._range_by_label.get(self.range_var.get(), 7)

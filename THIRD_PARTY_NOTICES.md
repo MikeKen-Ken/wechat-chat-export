@@ -58,6 +58,14 @@ License: Apache License 2.0
 
 Used for optional local speech recognition.
 
+## sv-ttk (Sun Valley ttk theme)
+
+Repository: https://github.com/rdbende/Sun-Valley-ttk-theme  
+Version used by this project: `2.6.1` (PyPI, exact version pin)  
+License: MIT (Copyright (c) rdbende)
+
+Used only for the GUI's visual theme (Windows 11 style, light/dark following Windows).
+
 ## Local ASR models (optional, user-downloaded)
 
 Models are not bundled in the repository or downloaded silently. When the

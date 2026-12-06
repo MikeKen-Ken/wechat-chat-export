@@ -164,10 +164,13 @@ class MainWindowMultiSelectTests(unittest.TestCase):
             patch.object(gui_app, "load_schedule", return_value=dict(schedule or {"enabled": False, "chats": []})),
             patch.object(gui_app, "read_recent_schedule_runs", return_value=[]),
             patch.object(gui_app, "read_events", return_value=[]),
+            # Deterministic theme regardless of this machine's Windows light/dark mode.
+            patch.dict(gui_app.os.environ, {gui_app.ui_theme.THEME_ENV_VAR: "light"}),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        self.addCleanup(setattr, gui_app.ui_theme, "_mode", "classic")
 
         app = gui_app.App()
         app.withdraw()

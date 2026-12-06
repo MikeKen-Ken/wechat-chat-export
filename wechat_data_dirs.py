@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
 from window_utils import place_child_window
+import ui_theme
 
 WECHAT_DATA_SUBDIRS = ("xwechat_files", "WeChat Files", "xwechat_files_data")
 _CONFIG_EXTS = {".ini", ".json", ".txt", ".cfg", ".conf", ".xml"}
@@ -437,7 +438,7 @@ def choose_wechat_data_dir(parent, current: str | None = None) -> str | None:
     note = ttk.Label(
         win,
         text="这里只做高可信来源 + 固定磁盘浅层扫描，不会递归扫完整个硬盘。找不到时可点“浏览其他目录”。",
-        foreground="#6b7280",
+        foreground=ui_theme.color("muted"),
         wraplength=840,
     )
     note.grid(row=2, column=0, sticky="w", padx=16, pady=(8, 4))
