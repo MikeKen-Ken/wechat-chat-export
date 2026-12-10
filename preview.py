@@ -11,7 +11,7 @@ from PIL import Image, ImageTk
 
 import export_range
 import ui_theme
-from window_utils import place_child_window
+from window_utils import place_child_window, resolve_active_modal_parent
 
 
 def _normalize_target_key(target_msg_key) -> tuple | None:
@@ -59,13 +59,26 @@ def _resolve_target_index(messages: list, target_msg_key, target_msg_index) -> i
 
 class ChatPreview(tk.Toplevel):
     PAGE_SIZE = 100
+    MAX_WINDOW_SIZE = 500
+    MAX_IMAGE_CACHE = 200
 
-    def __init__(self, parent, json_path, *, target_msg_key=None, target_msg_index=None):
-        super().__init__(parent)
+    def __init__(
+        self,
+        parent,
+        json_path,
+        *,
+        target_msg_key=None,
+        target_msg_index=None,
+        modal: bool | None = None,
+    ):
+        effective_parent, has_active_grab = resolve_active_modal_parent(parent)
+        effective_modal = has_active_grab if modal is None else bool(modal)
+        super().__init__(effective_parent)
         self.withdraw()
         self.title("聊天预览")
         self.minsize(720, 520)
-        self.transient(parent)
+        self.transient(effective_parent)
+        self._is_modal = effective_modal
 
         self.json_path = Path(json_path)
         self.chat_dir = self.json_path.parent
@@ -78,11 +91,18 @@ class ChatPreview(tk.Toplevel):
             self.messages, target_msg_key, target_msg_index
         )
         self.target_msg_range: tuple[str, str] | None = None
-        self.start_index = max(0, len(self.messages) - self.PAGE_SIZE)
+        total = len(self.messages)
         if self.target_msg_index is not None:
-            self.start_index = min(self.start_index, max(0, self.target_msg_index - 10))
+            half = self.PAGE_SIZE // 2
+            self.start_index = max(0, self.target_msg_index - half)
+            self.end_index = min(total, self.start_index + self.PAGE_SIZE)
+            if self.end_index == total:
+                self.start_index = max(0, self.end_index - self.PAGE_SIZE)
+        else:
+            self.end_index = total
+            self.start_index = max(0, total - self.PAGE_SIZE)
 
-        # Thumbnail cache avoids decoding the same image again when loading older pages.
+        # Thumbnail cache avoids decoding the same image again when loading older/newer pages.
         self.image_cache = {}
         self.embedded_widgets = []
         self.separator_widgets = []
@@ -108,7 +128,14 @@ class ChatPreview(tk.Toplevel):
             text="加载更早消息",
             command=self._load_older,
         )
-        self.load_btn.pack(side="left", padx=(0, 12))
+        self.load_btn.pack(side="left", padx=(0, 6))
+
+        self.load_newer_btn = ttk.Button(
+            controls,
+            text="加载更新消息",
+            command=self._load_newer,
+        )
+        self.load_newer_btn.pack(side="left", padx=(0, 12))
 
         self.count_label = ttk.Label(controls, text="")
         self.count_label.pack(side="left")
@@ -143,7 +170,6 @@ class ChatPreview(tk.Toplevel):
         self.text.configure(yscrollcommand=self.scrollbar.set)
         self.text.grid(row=0, column=0, sticky="nsew")
         self.scrollbar.grid(row=0, column=1, sticky="ns")
-        self.text.bind("<Configure>", self._resize_separators, add="+")
 
         self._configure_tags()
 
@@ -151,11 +177,11 @@ class ChatPreview(tk.Toplevel):
         self._render()
         place_child_window(
             self,
-            parent,
+            effective_parent,
             width=920,
             height=720,
             min_size=(720, 520),
-            modal=False,
+            modal=effective_modal,
         )
         if self.target_msg_range is not None:
             self.update_idletasks()
@@ -194,6 +220,19 @@ class ChatPreview(tk.Toplevel):
             spacing3=4,
         )
         self.text.tag_configure(
+            "separator_pad",
+            font=("Microsoft YaHei UI", -6),
+            spacing1=0,
+            spacing3=0,
+        )
+        self.text.tag_configure(
+            "separator",
+            background=ui_theme.color("divider"),
+            font=("Microsoft YaHei UI", -1),
+            spacing1=0,
+            spacing3=0,
+        )
+        self.text.tag_configure(
             "target_highlight",
             background=ui_theme.color("warn_bg"),
             foreground=ui_theme.color("strong"),
@@ -226,13 +265,23 @@ class ChatPreview(tk.Toplevel):
     def _render(self):
         # Rebuilding a Text document is cheap even for hundreds/thousands of
         # normal text messages, unlike rebuilding thousands of nested widgets.
+        if len(self.image_cache) > self.MAX_IMAGE_CACHE:
+            self.image_cache.clear()
         self._set_editable(True)
         self.text.delete("1.0", "end")
         self.embedded_widgets.clear()
         self.separator_widgets.clear()
 
-        shown = len(self.messages) - self.start_index
-        self.count_label.configure(text=f"显示 {shown}/{len(self.messages)} 条")
+        total = len(self.messages)
+        if total == 0:
+            self.count_label.configure(text="显示 0/0 条")
+        elif self.end_index < total:
+            self.count_label.configure(
+                text=f"第 {self.start_index + 1}-{self.end_index} / 共 {total} 条"
+            )
+        else:
+            shown = self.end_index - self.start_index
+            self.count_label.configure(text=f"显示 {shown}/{total} 条")
 
         remaining = self.start_index
         if remaining > 0:
@@ -244,12 +293,25 @@ class ChatPreview(tk.Toplevel):
         else:
             self.load_btn.configure(
                 state="disabled",
-                text="已加载全部消息",
+                text="已加载全部消息" if self.end_index >= total else "已到最早消息",
+            )
+
+        newer_remaining = max(0, total - self.end_index)
+        if newer_remaining > 0:
+            n_newer = min(self.PAGE_SIZE, newer_remaining)
+            self.load_newer_btn.configure(
+                state="normal",
+                text=f"加载更新 {n_newer} 条消息",
+            )
+        else:
+            self.load_newer_btn.configure(
+                state="disabled",
+                text="已到最新消息",
             )
 
         self.target_msg_range = None
         last_date = None
-        for offset, msg in enumerate(self.messages[self.start_index:]):
+        for offset, msg in enumerate(self.messages[self.start_index:self.end_index]):
             abs_idx = self.start_index + offset
             time_text = str(msg.get("time") or "")
             date = time_text[:10] if len(time_text) >= 10 else ""
@@ -270,9 +332,21 @@ class ChatPreview(tk.Toplevel):
         if self.start_index <= 0:
             return
         self.start_index = max(0, self.start_index - self.PAGE_SIZE)
+        if self.end_index - self.start_index > self.MAX_WINDOW_SIZE:
+            self.end_index = self.start_index + self.MAX_WINDOW_SIZE
         self._render()
         # New page starts at the top so the newly loaded older messages are visible.
         self.after_idle(lambda: self.text.yview_moveto(0.0))
+
+    def _load_newer(self):
+        total = len(self.messages)
+        if self.end_index >= total:
+            return
+        self.end_index = min(total, self.end_index + self.PAGE_SIZE)
+        if self.end_index - self.start_index > self.MAX_WINDOW_SIZE:
+            self.start_index = self.end_index - self.MAX_WINDOW_SIZE
+        self._render()
+        self.after_idle(lambda: self.text.yview_moveto(1.0))
 
     def _render_message(self, msg):
         time_text = str(msg.get("time") or "")
@@ -324,33 +398,13 @@ class ChatPreview(tk.Toplevel):
         return body_end
 
     def _insert_separator(self):
-        # One lightweight 1 px line per message. This keeps the original
-        # "solid line + breathing room" look without rebuilding each message
-        # as a nested Frame/Label tree.
-        self.text.insert("end", "\n")
-        line = tk.Frame(
-            self.text,
-            height=1,
-            borderwidth=0,
-            highlightthickness=0,
-            background=ui_theme.color("divider"),
-        )
-        self.separator_widgets.append(line)
-        self.embedded_widgets.append(line)
-        self.text.window_create("end", window=line, padx=0, pady=0)
-        self.text.insert("end", "\n\n")
-        self.after_idle(self._resize_separators)
+        # Lightweight pure-text 1 px divider tag avoids creating thousands of
+        # tk.Frame child windows and O(N^2) <Configure>/after_idle resize loops.
+        self.text.insert("end", "\n", "separator_pad")
+        self.text.insert("end", "\n", "separator")
 
     def _resize_separators(self, _event=None):
-        if not self.separator_widgets:
-            return
-        width = max(120, self.text.winfo_width() - 48)
-        for line in self.separator_widgets:
-            try:
-                if line.winfo_exists():
-                    line.configure(width=width)
-            except tk.TclError:
-                pass
+        return
 
     def _insert_button(self, text, command):
         button = ttk.Button(self.text, text=text, command=command)
@@ -403,14 +457,24 @@ class ChatPreview(tk.Toplevel):
             messagebox.showerror("聊天预览", f"无法打开：\n{exc}", parent=self)
 
 
-def open_chat_preview(parent, json_path, *, target_msg_key=None, target_msg_index=None):
+def open_chat_preview(
+    parent,
+    json_path,
+    *,
+    target_msg_key=None,
+    target_msg_index=None,
+    modal: bool | None = None,
+):
+    effective_parent, has_active_grab = resolve_active_modal_parent(parent)
+    effective_modal = has_active_grab if modal is None else bool(modal)
     path = Path(json_path)
     if not path.exists():
-        messagebox.showwarning("聊天预览", "没有找到导出的 JSON。", parent=parent)
+        messagebox.showwarning("聊天预览", "没有找到导出的 JSON。", parent=effective_parent)
         return None
     return ChatPreview(
-        parent,
+        effective_parent,
         path,
         target_msg_key=target_msg_key,
         target_msg_index=target_msg_index,
+        modal=effective_modal,
     )
