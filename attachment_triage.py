@@ -653,6 +653,28 @@ def _now_str(now: datetime | None = None) -> str:
     return (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _cleanup_unreferenced_managed_files(
+    base_dir: Path,
+    candidate_rel_paths: list[str],
+    ledger: dict,
+) -> None:
+    if not candidate_rel_paths:
+        return
+    still_referenced = {
+        _normalize_rel_path(r.get("path"))
+        for r in (ledger.get("records") or {}).values()
+        if isinstance(r, dict) and r.get("path")
+    }
+    for rel_path in candidate_rel_paths:
+        norm_rel = _normalize_rel_path(rel_path)
+        if not norm_rel or norm_rel in still_referenced:
+            continue
+        target = resolve_chat_media_path(base_dir, norm_rel)
+        if target is not None and target.is_file() and target.name.startswith("triage_manual_"):
+            _ensure_writable(target)
+            target.unlink(missing_ok=True)
+
+
 def set_triage_record(
     chat_dir: Path | str,
     msg_or_key: dict | tuple | list,
@@ -681,8 +703,18 @@ def set_triage_record(
     })
     if record is None:
         raise ValueError(f"Invalid triage record: status={status!r}, path={path!r}")
+    prev = ledger["records"].get(skey)
+    replaced_paths: list[str] = []
+    if (
+        isinstance(prev, dict)
+        and prev.get("status") == "manual"
+        and prev.get("path")
+        and _normalize_rel_path(prev.get("path")) != _normalize_rel_path(record.get("path"))
+    ):
+        replaced_paths.append(prev["path"])
     ledger["records"][skey] = record
     save_triage_ledger(base_dir, ledger)
+    _cleanup_unreferenced_managed_files(base_dir, replaced_paths, ledger)
     return record
 
 
@@ -702,8 +734,12 @@ def ignore_messages(
     ledger = load_triage_ledger(base_dir)
     clean_reason = str(reason or "").strip() or DEFAULT_IGNORE_REASON
     stamp = _now_str(now)
+    replaced_paths: list[str] = []
     for item in messages_or_keys or []:
         skey = serialize_msg_key(item)
+        prev = ledger["records"].get(skey)
+        if isinstance(prev, dict) and prev.get("status") == "manual" and prev.get("path"):
+            replaced_paths.append(prev["path"])
         kind = _infer_media_kind(item) if isinstance(item, dict) else ""
         filename = ""
         if isinstance(item, dict):
@@ -719,6 +755,7 @@ def ignore_messages(
             "updated_at": stamp,
         }
     save_triage_ledger(base_dir, ledger)
+    _cleanup_unreferenced_managed_files(base_dir, replaced_paths, ledger)
     if sync_artifacts:
         return sync_chat_export_artifacts(
             base_dir, out_root=out_root, username=username, split_chars=split_chars
@@ -749,16 +786,7 @@ def restore_messages_pending(
     save_triage_ledger(base_dir, ledger)
 
     if delete_managed_manual_files and removed_paths:
-        still_referenced = {
-            r.get("path") for r in ledger["records"].values() if r.get("path")
-        }
-        for rel_path in removed_paths:
-            if rel_path in still_referenced:
-                continue
-            target = resolve_chat_media_path(base_dir, rel_path)
-            if target is not None and target.is_file() and target.name.startswith("triage_manual_"):
-                _ensure_writable(target)
-                target.unlink(missing_ok=True)
+        _cleanup_unreferenced_managed_files(base_dir, removed_paths, ledger)
 
     if sync_artifacts:
         return sync_chat_export_artifacts(
@@ -842,7 +870,34 @@ def apply_manual_file(
     return {"path": rel_path}
 
 
-def _coerce_image_to_png_bytes(image_or_bytes) -> tuple[bytes, bool]:
+def is_standard_image_bytes(payload: bytes) -> bool:
+    """Return True if payload starts with PNG/JPEG/GIF/WEBP magic bytes."""
+    return (
+        payload.startswith(b"\x89PNG\r\n\x1a\n")
+        or payload.startswith(b"\xff\xd8\xff")
+        or payload.startswith((b"GIF87a", b"GIF89a"))
+        or (payload[:4] == b"RIFF" and payload[8:12] == b"WEBP")
+    )
+
+
+def is_valid_image_bytes(data: bytes | bytearray | memoryview | None) -> bool:
+    """Validate raw image bytes via magic headers or PIL verification."""
+    if not data:
+        return False
+    payload = bytes(data)
+    if is_standard_image_bytes(payload):
+        return True
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(payload)) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+def coerce_image_to_png_bytes(image_or_bytes) -> tuple[bytes, bool]:
     """Accept raw image bytes or a PIL Image object; return (bytes, converted_to_png)."""
     if image_or_bytes is None:
         raise ValueError("图像数据为空，无法补齐。")
@@ -857,13 +912,7 @@ def _coerce_image_to_png_bytes(image_or_bytes) -> tuple[bytes, bool]:
     payload = bytes(image_or_bytes)
     if not payload:
         raise ValueError("图像数据为空，无法补齐。")
-    is_standard_image = (
-        payload.startswith(b"\x89PNG\r\n\x1a\n")
-        or payload.startswith(b"\xff\xd8\xff")
-        or payload.startswith((b"GIF87a", b"GIF89a"))
-        or (payload[:4] == b"RIFF" and payload[8:12] == b"WEBP")
-    )
-    if is_standard_image:
+    if is_standard_image_bytes(payload):
         return payload, False
     try:
         from PIL import Image
@@ -876,6 +925,9 @@ def _coerce_image_to_png_bytes(image_or_bytes) -> tuple[bytes, bool]:
             return buf.getvalue(), True
     except Exception:
         return payload, False
+
+
+_coerce_image_to_png_bytes = coerce_image_to_png_bytes
 
 
 def apply_manual_image_bytes(
@@ -894,7 +946,7 @@ def apply_manual_image_bytes(
     """Save clipboard/raw image bytes or PIL Image into managed triage image storage and bind it."""
     base_dir = Path(chat_dir)
     target_name = filename or "clipboard.png"
-    payload, converted = _coerce_image_to_png_bytes(image_bytes)
+    payload, converted = coerce_image_to_png_bytes(image_bytes)
     if converted:
         target_name = f"{Path(target_name).stem or 'clipboard'}.png"
 

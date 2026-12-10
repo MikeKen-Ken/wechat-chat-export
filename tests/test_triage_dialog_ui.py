@@ -420,6 +420,82 @@ class TriageAppIntegrationTests(unittest.TestCase):
                 if dlg.winfo_exists():
                     dlg.destroy()
 
+    def test_export_history_dialog_triage_forwards_preview_target_and_keeps_1arg_compat(self):
+        import app as gui_app
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            msgs = [
+                {
+                    "server_id": "311",
+                    "time": "2026-12-01 09:00:00",
+                    "sender": "客户B",
+                    "type": "文本",
+                    "type_code": 1,
+                    "content": "前置消息",
+                },
+                {
+                    "server_id": "312",
+                    "time": "2026-12-01 09:01:00",
+                    "sender": "客户B",
+                    "type": "图片",
+                    "type_code": 3,
+                    "content": "[图片]",
+                    "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+                },
+            ]
+            chat_dir = _write_sample_chat(out_root, "客户B", "客户B", msgs, username="wxid_b")
+            json_path = chat_dir / "chat_full_parsed.json"
+            records = export_range.list_export_history(out_root)
+
+            # 1. Backward compatibility: 1-arg on_preview must not raise TypeError
+            one_arg_calls = []
+            dlg_compat = gui_app._ExportHistoryDialog(
+                self.root,
+                records,
+                on_preview=lambda jp: one_arg_calls.append(Path(jp)),
+                on_open_path=lambda _p: None,
+                out_root=out_root,
+            )
+            try:
+                triage_compat = dlg_compat._open_triage(wait=False)
+                try:
+                    triage_compat.open_selected_preview()
+                finally:
+                    if triage_compat.winfo_exists():
+                        triage_compat.destroy()
+                self.assertEqual(len(one_arg_calls), 1)
+                self.assertEqual(one_arg_calls[0].resolve(), json_path.resolve())
+            finally:
+                if dlg_compat.winfo_exists():
+                    dlg_compat.destroy()
+
+            # 2. Full App.open_export_history -> _ExportHistoryDialog -> Triage -> open_chat_preview forwarding
+            app = self._create_app(out_root)
+            preview_calls = []
+
+            def _fake_wait_window(win):
+                if isinstance(win, gui_app._ExportHistoryDialog):
+                    triage_dlg = win._open_triage(wait=False)
+                    try:
+                        triage_dlg.open_selected_preview()
+                    finally:
+                        if triage_dlg.winfo_exists():
+                            triage_dlg.destroy()
+                    if win.winfo_exists():
+                        win.destroy()
+
+            with patch.object(gui_app, "open_chat_preview", side_effect=lambda parent, jp, **kw: preview_calls.append((parent, Path(jp), kw))), \
+                 patch.object(app, "wait_window", side_effect=_fake_wait_window):
+                app.open_export_history()
+
+            self.assertEqual(len(preview_calls), 1)
+            parent_arg, jp_arg, kw_arg = preview_calls[0]
+            self.assertIs(parent_arg, app)
+            self.assertEqual(jp_arg.resolve(), json_path.resolve())
+            self.assertEqual(kw_arg["target_msg_index"], 1)
+            self.assertEqual(kw_arg["target_msg_key"], list(export_range.msg_dedup_key(msgs[1])))
+
     def test_main_window_triage_shortcut_and_export_complete_prompt(self):
         import app as gui_app
 
@@ -464,6 +540,8 @@ class TriageAppIntegrationTests(unittest.TestCase):
                 },
             ))
             with patch("app.messagebox.askyesno", return_value=True) as ask_mock, \
+                 patch("app.messagebox.showinfo", side_effect=AssertionError("Expected askyesno, got showinfo")), \
+                 patch("app.messagebox.showwarning", side_effect=AssertionError("Expected askyesno, got showwarning")), \
                  patch.object(app, "open_attachment_triage") as open_mock:
                 app.poll_queue()
                 ask_mock.assert_called_once()
@@ -516,10 +594,125 @@ class TriageAppIntegrationTests(unittest.TestCase):
                 },
             ))
             with patch("app.messagebox.askyesno", return_value=True) as ask_mock, \
+                 patch("app.messagebox.showinfo", side_effect=AssertionError("Expected askyesno, got showinfo")), \
+                 patch("app.messagebox.showwarning", side_effect=AssertionError("Expected askyesno, got showwarning")), \
                  patch.object(app, "open_attachment_triage") as open_mock:
                 app.poll_queue()
                 ask_mock.assert_called_once()
                 open_mock.assert_called_once_with(initial_chat_dir=str(chat_dir))
+
+    def test_all_done_export_complete_prompt_offers_triage_shortcut_when_pending_exists(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            msgs = [
+                {
+                    "server_id": "411",
+                    "time": "2026-12-01 09:00:00",
+                    "sender": "客户C",
+                    "type": "图片",
+                    "type_code": 3,
+                    "content": "[图片]",
+                    "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+                }
+            ]
+            chat_dir = _write_sample_chat(out_root, "客户C", "客户C", msgs, username="wxid_c")
+            app = self._create_app(out_root)
+
+            # 1. Exported chat in all_done has pending attachments -> askyesno -> opens triage
+            app.q.put((
+                "all_done",
+                {
+                    "output_dir": str(out_root),
+                    "discovered_total": 1,
+                    "selected_total": 1,
+                    "exported": 1,
+                    "skipped_empty": 0,
+                    "failed": 0,
+                    "total_messages": 1,
+                    "index_md": str(out_root / "INDEX.md"),
+                    "chats": [
+                        {
+                            "name": "客户C",
+                            "username": "wxid_c",
+                            "status": "exported",
+                            "message_count": 1,
+                            "output_dir": str(chat_dir),
+                            "missing_media_count": 1,
+                        }
+                    ],
+                },
+            ))
+            with patch("app.messagebox.askyesno", return_value=True) as ask_mock, \
+                 patch("app.messagebox.showinfo", side_effect=AssertionError("Expected askyesno, got showinfo")), \
+                 patch("app.messagebox.showwarning", side_effect=AssertionError("Expected askyesno, got showwarning")), \
+                 patch.object(app, "open_attachment_triage") as open_mock:
+                app.poll_queue()
+                ask_mock.assert_called_once()
+                self.assertIn("待补", ask_mock.call_args[0][1])
+                open_mock.assert_called_once_with(initial_chat_dir=str(chat_dir))
+
+            # 2. Skipped up-to-date chat with missing_media_report (output_dir=None) also resolves chat_dir
+            app.q.put((
+                "all_done",
+                {
+                    "output_dir": str(out_root),
+                    "discovered_total": 1,
+                    "selected_total": 1,
+                    "exported": 0,
+                    "skipped_empty": 1,
+                    "failed": 0,
+                    "total_messages": 0,
+                    "index_md": str(out_root / "INDEX.md"),
+                    "chats": [
+                        {
+                            "name": "客户C",
+                            "username": "wxid_c",
+                            "status": "skipped_up_to_date",
+                            "output_dir": None,
+                            "missing_media_count": 1,
+                            "missing_media_report": str(chat_dir / "待下载附件清单.txt"),
+                        }
+                    ],
+                },
+            ))
+            with patch("app.messagebox.askyesno", return_value=True) as ask_mock, \
+                 patch("app.messagebox.showinfo", side_effect=AssertionError("Expected askyesno, got showinfo")), \
+                 patch("app.messagebox.showwarning", side_effect=AssertionError("Expected askyesno, got showwarning")), \
+                 patch.object(app, "open_attachment_triage") as open_mock:
+                app.poll_queue()
+                ask_mock.assert_called_once()
+                open_mock.assert_called_once_with(initial_chat_dir=str(chat_dir))
+
+            # 3. Zero pending attachments -> showinfo only
+            app.q.put((
+                "all_done",
+                {
+                    "output_dir": str(out_root),
+                    "discovered_total": 1,
+                    "selected_total": 1,
+                    "exported": 1,
+                    "skipped_empty": 0,
+                    "failed": 0,
+                    "total_messages": 1,
+                    "index_md": str(out_root / "INDEX.md"),
+                    "chats": [
+                        {
+                            "name": "客户C",
+                            "username": "wxid_c",
+                            "status": "exported",
+                            "message_count": 1,
+                            "output_dir": str(chat_dir),
+                            "missing_media_count": 0,
+                        }
+                    ],
+                },
+            ))
+            with patch("app.messagebox.showinfo") as info_mock, \
+                 patch("app.messagebox.askyesno", side_effect=AssertionError("Should not prompt when 0 pending")), \
+                 patch.object(app, "open_attachment_triage") as open_mock:
+                app.poll_queue()
+                info_mock.assert_called_once()
+                open_mock.assert_not_called()
 
     def test_dark_theme_and_reserved_action_frames(self):
         import app_triage_ui

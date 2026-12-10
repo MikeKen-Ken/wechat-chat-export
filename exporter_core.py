@@ -3566,6 +3566,7 @@ def _export_chat_impl(
 
                                 manual_voice_media = {
                                     "kind": "voice",
+                                    "available": True,
                                     "path": str(manual_path),
                                     "silk_path": silk_path,
                                     "format": fmt,
@@ -3924,24 +3925,39 @@ def _export_chat_impl(
                     new_media = new_msg.get("media") if isinstance(new_msg.get("media"), dict) else None
                     old_ok = bool(old_media and old_media.get("available") and old_media.get("path"))
                     new_ok = bool(new_media and new_media.get("available") and new_media.get("path"))
+                    old_is_reused = (old_media or {}).get("triage_status") == "reused"
+                    new_wechat_ok = new_ok and not (new_media or {}).get("triage_status")
+                    media_upgraded = new_ok and ((not old_ok) or (old_is_reused and new_wechat_ok))
                     old_tr = str(old_msg.get("transcript") or (old_media or {}).get("transcript") or "").strip()
                     new_tr = str(new_msg.get("transcript") or (new_media or {}).get("transcript") or "").strip()
                     tr_updated = bool(new_tr) and ((not old_tr) or (retranscribe and new_tr != old_tr))
-                    if (new_ok and not old_ok) or tr_updated:
-                        updated_msg = dict(old_msg)
-                        if new_ok:
-                            updated_msg["media"] = dict(new_media)
-                        if tr_updated:
-                            updated_msg["transcript"] = new_tr
-                            updated_msg["transcript_source"] = (
-                                new_msg.get("transcript_source")
-                                or (new_media or {}).get("transcript_source")
-                            )
-                            if isinstance(updated_msg.get("media"), dict):
-                                updated_msg["media"] = dict(updated_msg["media"])
-                                updated_msg["media"]["transcript"] = new_tr
-                                if updated_msg["transcript_source"]:
-                                    updated_msg["media"]["transcript_source"] = updated_msg["transcript_source"]
+                    if media_upgraded or tr_updated:
+                        if old_is_reused and new_wechat_ok:
+                            updated_msg = dict(new_msg)
+                            if old_tr and not new_tr:
+                                updated_msg["transcript"] = old_tr
+                                if old_msg.get("transcript_source"):
+                                    updated_msg["transcript_source"] = old_msg["transcript_source"]
+                                if isinstance(updated_msg.get("media"), dict):
+                                    updated_msg["media"] = dict(updated_msg["media"])
+                                    updated_msg["media"]["transcript"] = old_tr
+                                    if old_msg.get("transcript_source"):
+                                        updated_msg["media"]["transcript_source"] = old_msg["transcript_source"]
+                        else:
+                            updated_msg = dict(old_msg)
+                            if media_upgraded:
+                                updated_msg["media"] = dict(new_media)
+                            if tr_updated:
+                                updated_msg["transcript"] = new_tr
+                                updated_msg["transcript_source"] = (
+                                    new_msg.get("transcript_source")
+                                    or (new_media or {}).get("transcript_source")
+                                )
+                                if isinstance(updated_msg.get("media"), dict):
+                                    updated_msg["media"] = dict(updated_msg["media"])
+                                    updated_msg["media"]["transcript"] = new_tr
+                                    if updated_msg["transcript_source"]:
+                                        updated_msg["media"]["transcript_source"] = updated_msg["transcript_source"]
                         merged_map[k] = updated_msg
                         repaired_media_count += 1
                 else:
@@ -4809,10 +4825,16 @@ def _export_all_chats_impl(
                 failed += 1
                 log(f"该会话导出失败，继续下一个：{entry['error']}")
             else:
+                mm_summary = result.get("missing_media_summary") or {}
+                mm_dates = list((mm_summary.get("date_keys") or [])[:5])
                 if result.get("no_new_messages"):
                     entry["status"] = "skipped_up_to_date"
+                    if result.get("output_dir"):
+                        entry["output_dir"] = result["output_dir"]
                     if result.get("missing_media_count"):
                         entry["missing_media_count"] = int(result["missing_media_count"])
+                    if mm_dates:
+                        entry["missing_media_dates"] = mm_dates
                     if result.get("missing_media_report"):
                         entry["missing_media_report"] = result["missing_media_report"]
                     skipped_empty += 1
@@ -4843,6 +4865,11 @@ def _export_all_chats_impl(
                         **(
                             {"missing_media_count": int(result["missing_media_count"])}
                             if result.get("missing_media_count")
+                            else {}
+                        ),
+                        **(
+                            {"missing_media_dates": mm_dates}
+                            if mm_dates
                             else {}
                         ),
                         **(
