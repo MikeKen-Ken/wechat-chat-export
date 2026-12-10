@@ -390,9 +390,11 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
         return False
     lt = _low_type(row.get("local_type"))
     old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
-    if (old_media or {}).get("triage_status") == "ignored":
+    triage_status = (old_media or {}).get("triage_status")
+    if triage_status == "ignored":
         return False
-    media_failed = isinstance(old_media, dict) and old_media.get("available") is False
+    is_reused = triage_status == "reused"
+    media_failed = isinstance(old_media, dict) and (old_media.get("available") is False or is_reused)
 
     if lt == 3:
         return bool(opts.get("images") and media_failed)
@@ -410,6 +412,8 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
         )
     if lt == 34:
         if opts.get("transcribe") and opts.get("retranscribe"):
+            return True
+        if opts.get("voices") and is_reused:
             return True
         old_tr = str(
             old_msg.get("transcript") or (old_media or {}).get("transcript") or ""

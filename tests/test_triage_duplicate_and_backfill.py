@@ -554,6 +554,275 @@ class ExporterCoreBackfillReplayTests(unittest.TestCase):
         self.assertNotIn('["srv","8103"]', ledger_after["records"])
         self.assertIn('["srv","8104"]', ledger_after["records"])
 
+    def test_manual_voice_media_sets_available_true_for_incremental_merge_without_asr(self):
+        core = _load_core(media_downloader_mock=Mock(return_value=Mock()))
+        msgs = [
+            {
+                "local_id": 1,
+                "local_type": 34,
+                "sort_seq": 100,
+                "server_id": 8201,
+                "create_time": self._ts(2026, 12, 1, 9),
+                "message_content": "",
+            },
+        ]
+        _create_message_db(self.msg_db, "wxid_client", msgs)
+        db = _FakeDB(self.msg_db)
+
+        with patch.object(core, "_write_voice_from_row", return_value=(None, "未找到语音数据", "")):
+            res1 = core._export_chat_impl(
+                out_root=self.out,
+                db=db,
+                contact=self.contact,
+                export_voices=True,
+                transcribe_voices=False,
+            )
+
+        chat_dir = Path(res1["output_dir"])
+        voice_mp3 = self.root / "manual_no_asr.mp3"
+        voice_mp3.write_bytes(b"ID3" + b"\x00" * 32)
+        attachment_triage.apply_manual_file(
+            chat_dir,
+            {"server_id": "8201"},
+            voice_mp3,
+            kind="voice",
+            sync_artifacts=False,
+            out_root=self.out,
+        )
+
+        # Incremental run with ASR disabled must still detect new_ok=True and repair the pending voice
+        with patch.object(core, "_write_voice_from_row", return_value=(None, "未找到语音数据", "")):
+            res_inc = core._export_chat_impl(
+                out_root=self.out,
+                db=db,
+                contact=self.contact,
+                export_voices=True,
+                transcribe_voices=False,
+                incremental=True,
+            )
+
+        self.assertFalse(res_inc.get("no_new_messages"))
+        self.assertEqual(res_inc["repaired_media_count"], 1)
+        parsed = json.loads(Path(res1["json"]).read_text(encoding="utf-8-sig"))
+        msg8201 = parsed["messages"][0]
+        self.assertIs(msg8201["media"]["available"], True)
+        self.assertEqual(msg8201["media"]["triage_status"], "manual")
+        self.assertTrue(msg8201["media"]["path"].startswith("media/voices/triage_manual_"))
+
+    def test_incremental_auto_promotes_reused_when_wechat_cache_arrives_without_false_overwrite(self):
+        core = _load_core(media_downloader_mock=Mock(return_value=Mock()))
+        msgs = [
+            {
+                "local_id": 1,
+                "local_type": 49,
+                "sort_seq": 100,
+                "server_id": 8301,
+                "create_time": self._ts(2026, 12, 1, 9),
+                "message_content": "<appmsg><title>合同.pdf</title><type>6</type></appmsg>",
+            },
+            {
+                "local_id": 2,
+                "local_type": 49,
+                "sort_seq": 200,
+                "server_id": 8302,
+                "create_time": self._ts(2026, 12, 1, 10),
+                "message_content": "<appmsg><title>合同.pdf</title><type>6</type></appmsg>",
+            },
+            {
+                "local_id": 3,
+                "local_type": 3,
+                "sort_seq": 300,
+                "server_id": 8303,
+                "create_time": self._ts(2026, 12, 1, 11),
+                "message_content": "<img/>",
+            },
+            {
+                "local_id": 4,
+                "local_type": 3,
+                "sort_seq": 400,
+                "server_id": 8304,
+                "create_time": self._ts(2026, 12, 1, 12),
+                "message_content": "<img/>",
+            },
+        ]
+        _create_message_db(self.msg_db, "wxid_client", msgs)
+        db = _FakeDB(self.msg_db)
+
+        def copy_initial(_md, row, _content, _idx, file_dir):
+            if row["server_id"] == 8301:
+                file_dir.mkdir(parents=True, exist_ok=True)
+                p = file_dir / "100_1_合同.pdf"
+                p.write_bytes(b"%PDF 8301")
+                return {"kind": "file", "path": str(p), "name": "合同.pdf", "previewable": False}, None
+            return None, "缓存未找到"
+
+        def img_initial(_db, _md, row, _u, _idx, img_dir, _keys):
+            if row["server_id"] == 8303:
+                img_dir.mkdir(parents=True, exist_ok=True)
+                p = img_dir / "300_3_existing.jpg"
+                p.write_bytes(b"\xff\xd8\xff8303")
+                return {"kind": "image", "path": str(p), "variant": "high", "previewable": True}, None
+            return None, "未下载原图"
+
+        with (
+            patch.object(core, "_index_image_files", return_value={}),
+            patch.object(core, "_ensure_cfg_dword", return_value=(None, None)),
+            patch.object(core, "_write_image_from_row", side_effect=img_initial),
+            patch.object(core, "_index_local_files", return_value={"count": 1}),
+            patch.object(core, "_copy_file_from_row", side_effect=copy_initial),
+        ):
+            res1 = core._export_chat_impl(
+                out_root=self.out,
+                db=db,
+                contact=self.contact,
+                export_images=True,
+                export_files=True,
+                export_voices=False,
+                transcribe_voices=False,
+            )
+
+        chat_dir = Path(res1["output_dir"])
+        attachment_triage.reuse_chat_file(
+            chat_dir, {"server_id": "8302"}, "media/files/100_1_合同.pdf", filename="合同.pdf", out_root=self.out
+        )
+        attachment_triage.reuse_chat_file(
+            chat_dir, {"server_id": "8304"}, "media/images/300_3_existing.jpg", filename="existing.jpg", out_root=self.out
+        )
+
+        # 1. Incremental export while WeChat still lacks 8302/8304 must NOT falsely overwrite
+        with (
+            patch.object(core, "_index_image_files", return_value={}),
+            patch.object(core, "_ensure_cfg_dword", return_value=(None, None)),
+            patch.object(core, "_write_image_from_row", side_effect=img_initial),
+            patch.object(core, "_index_local_files", return_value={"count": 1}),
+            patch.object(core, "_copy_file_from_row", side_effect=copy_initial),
+        ):
+            res_still = core._export_chat_impl(
+                out_root=self.out,
+                db=db,
+                contact=self.contact,
+                export_images=True,
+                export_files=True,
+                export_voices=False,
+                transcribe_voices=False,
+                incremental=True,
+            )
+
+        self.assertTrue(res_still["no_new_messages"])
+        self.assertEqual(res_still["repaired_media_count"], 0)
+        ledger_still = attachment_triage.load_triage_ledger(chat_dir)
+        self.assertIn('["srv","8302"]', ledger_still["records"])
+        self.assertIn('["srv","8304"]', ledger_still["records"])
+
+        # 2. Incremental export when WeChat cache arrives for 8302 & 8304 -> auto-promotes & refreshes artifacts
+        def copy_arrived(_md, row, _content, _idx, file_dir):
+            file_dir.mkdir(parents=True, exist_ok=True)
+            if row["server_id"] == 8301:
+                p = file_dir / "100_1_合同.pdf"
+                p.write_bytes(b"%PDF 8301")
+                return {"kind": "file", "path": str(p), "name": "合同.pdf", "previewable": False}, None
+            if row["server_id"] == 8302:
+                p = file_dir / "200_2_合同.pdf"
+                p.write_bytes(b"%PDF wechat 8302")
+                return {"kind": "file", "path": str(p), "name": "合同.pdf", "previewable": False}, None
+            return None, "缓存未找到"
+
+        def img_arrived(_db, _md, row, _u, _idx, img_dir, _keys):
+            img_dir.mkdir(parents=True, exist_ok=True)
+            if row["server_id"] == 8303:
+                p = img_dir / "300_3_existing.jpg"
+                p.write_bytes(b"\xff\xd8\xff8303")
+                return {"kind": "image", "path": str(p), "variant": "high", "previewable": True}, None
+            if row["server_id"] == 8304:
+                p = img_dir / "400_4_wechat.jpg"
+                p.write_bytes(b"\xff\xd8\xff8304")
+                return {"kind": "image", "path": str(p), "variant": "high", "previewable": True}, None
+            return None, "未下载原图"
+
+        with (
+            patch.object(core, "_index_image_files", return_value={}),
+            patch.object(core, "_ensure_cfg_dword", return_value=(None, None)),
+            patch.object(core, "_write_image_from_row", side_effect=img_arrived),
+            patch.object(core, "_index_local_files", return_value={"count": 2}),
+            patch.object(core, "_copy_file_from_row", side_effect=copy_arrived),
+        ):
+            res_arrived = core._export_chat_impl(
+                out_root=self.out,
+                db=db,
+                contact=self.contact,
+                export_images=True,
+                export_files=True,
+                export_voices=False,
+                transcribe_voices=False,
+                incremental=True,
+            )
+
+        self.assertFalse(res_arrived.get("no_new_messages"))
+        self.assertEqual(res_arrived["repaired_media_count"], 2)
+        parsed_after = json.loads(Path(res1["json"]).read_text(encoding="utf-8-sig"))
+        by_srv = {str(m["server_id"]): m for m in parsed_after["messages"]}
+        self.assertEqual(by_srv["8302"]["media"]["path"], "media/files/200_2_合同.pdf")
+        self.assertNotIn("triage_status", by_srv["8302"]["media"])
+        self.assertEqual(by_srv["8304"]["media"]["path"], "media/images/400_4_wechat.jpg")
+        self.assertNotIn("triage_status", by_srv["8304"]["media"])
+        ledger_after = attachment_triage.load_triage_ledger(chat_dir)
+        self.assertEqual(ledger_after["records"], {})
+        md_after = Path(res1["md"]).read_text(encoding="utf-8")
+        self.assertIn("media/images/400_4_wechat.jpg", md_after)
+        self.assertIn("200_2_", md_after)
+
+    def test_classify_incremental_candidates_probes_reused_by_enabled_media_kind(self):
+        rows = [
+            {"local_id": 1, "local_type": 3, "server_id": 9001, "create_time": 1700000001, "sort_seq": 1},
+            {"local_id": 2, "local_type": 49, "server_id": 9002, "create_time": 1700000002, "sort_seq": 2},
+            {"local_id": 3, "local_type": 43, "server_id": 9003, "create_time": 1700000003, "sort_seq": 3},
+            {"local_id": 4, "local_type": 34, "server_id": 9004, "create_time": 1700000004, "sort_seq": 4},
+        ]
+        existing_map = {
+            ("srv", "9001"): {
+                "server_id": "9001",
+                "type_code": 3,
+                "content": "[图片]",
+                "media": {"kind": "image", "available": True, "path": "media/images/x.jpg", "triage_status": "reused"},
+            },
+            ("srv", "9002"): {
+                "server_id": "9002",
+                "type_code": 49,
+                "content": "[文件] a.pdf",
+                "media": {"kind": "file", "available": True, "path": "media/files/a.pdf", "triage_status": "reused"},
+            },
+            ("srv", "9003"): {
+                "server_id": "9003",
+                "type_code": 43,
+                "content": "[视频]",
+                "media": {"kind": "video", "available": True, "path": "media/videos/v.mp4", "triage_status": "reused"},
+            },
+            ("srv", "9004"): {
+                "server_id": "9004",
+                "type_code": 34,
+                "content": "[语音]",
+                "media": {"kind": "voice", "available": True, "path": "media/voices/v.wav", "triage_status": "reused"},
+            },
+        }
+        res_all_off = export_range.classify_incremental_candidates(
+            rows,
+            existing_map,
+            None,
+            retry_media_opts={"images": False, "files": False, "videos": False, "voices": False, "transcribe": False},
+        )
+        self.assertEqual(res_all_off["repair_keys"], set())
+
+        res_all_on = export_range.classify_incremental_candidates(
+            rows,
+            existing_map,
+            None,
+            retry_media_opts={"images": True, "files": True, "videos": True, "voices": True, "transcribe": False},
+        )
+        self.assertEqual(
+            res_all_on["repair_keys"],
+            {("srv", "9001"), ("srv", "9002"), ("srv", "9003"), ("srv", "9004")},
+        )
+
 
 class TriageDialogDuplicateAndBackfillUITests(unittest.TestCase):
     def setUp(self):
