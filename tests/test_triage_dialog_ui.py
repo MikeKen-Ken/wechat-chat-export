@@ -548,7 +548,7 @@ class TriageAppIntegrationTests(unittest.TestCase):
                     self.assertTrue(ui_theme.is_dark())
                     self.assertTrue(len(dlg.ignore_actions_frame.winfo_children()) > 0)
                     self.assertEqual(len(dlg.locate_actions_frame.winfo_children()), 3)
-                    self.assertEqual(dlg.backfill_actions_frame.winfo_children(), [])
+                    self.assertTrue(len(dlg.backfill_actions_frame.winfo_children()) > 0)
                 finally:
                     if dlg.winfo_exists():
                         dlg.destroy()

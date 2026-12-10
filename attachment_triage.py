@@ -730,7 +730,7 @@ def restore_messages_pending(
     chat_dir: Path | str,
     messages_or_keys: list,
     *,
-    delete_managed_manual_files: bool = False,
+    delete_managed_manual_files: bool = True,
     sync_artifacts: bool = True,
     out_root: Path | str | None = None,
     username: str | None = None,
@@ -842,10 +842,46 @@ def apply_manual_file(
     return {"path": rel_path}
 
 
+def _coerce_image_to_png_bytes(image_or_bytes) -> tuple[bytes, bool]:
+    """Accept raw image bytes or a PIL Image object; return (bytes, converted_to_png)."""
+    if image_or_bytes is None:
+        raise ValueError("图像数据为空，无法补齐。")
+    if hasattr(image_or_bytes, "save") and hasattr(image_or_bytes, "size"):
+        buf = io.BytesIO()
+        img = image_or_bytes
+        if getattr(img, "mode", "") not in {"RGB", "RGBA", "L", "LA", "P"}:
+            img = img.convert("RGBA")
+        img.save(buf, format="PNG")
+        return buf.getvalue(), True
+
+    payload = bytes(image_or_bytes)
+    if not payload:
+        raise ValueError("图像数据为空，无法补齐。")
+    is_standard_image = (
+        payload.startswith(b"\x89PNG\r\n\x1a\n")
+        or payload.startswith(b"\xff\xd8\xff")
+        or payload.startswith((b"GIF87a", b"GIF89a"))
+        or (payload[:4] == b"RIFF" and payload[8:12] == b"WEBP")
+    )
+    if is_standard_image:
+        return payload, False
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(payload)) as im:
+            buf = io.BytesIO()
+            if getattr(im, "mode", "") not in {"RGB", "RGBA", "L", "LA", "P"}:
+                im = im.convert("RGBA")
+            im.save(buf, format="PNG")
+            return buf.getvalue(), True
+    except Exception:
+        return payload, False
+
+
 def apply_manual_image_bytes(
     chat_dir: Path | str,
     msg_or_key: dict | tuple | list,
-    image_bytes: bytes,
+    image_bytes: bytes | object,
     *,
     filename: str = "clipboard.png",
     source: str = "manual_clipboard",
@@ -855,30 +891,12 @@ def apply_manual_image_bytes(
     split_chars: int | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Save clipboard/raw image bytes into managed triage image storage and bind it."""
-    if not image_bytes:
-        raise ValueError("图像数据为空，无法补齐。")
+    """Save clipboard/raw image bytes or PIL Image into managed triage image storage and bind it."""
     base_dir = Path(chat_dir)
-    payload = bytes(image_bytes)
     target_name = filename or "clipboard.png"
-
-    is_standard_image = (
-        payload.startswith(b"\x89PNG\r\n\x1a\n")
-        or payload.startswith(b"\xff\xd8\xff")
-        or payload.startswith((b"GIF87a", b"GIF89a"))
-        or (payload[:4] == b"RIFF" and payload[8:12] == b"WEBP")
-    )
-    if not is_standard_image:
-        try:
-            from PIL import Image
-
-            with Image.open(io.BytesIO(payload)) as im:
-                buf = io.BytesIO()
-                im.save(buf, format="PNG")
-                payload = buf.getvalue()
-                target_name = f"{Path(target_name).stem or 'clipboard'}.png"
-        except Exception:
-            pass
+    payload, converted = _coerce_image_to_png_bytes(image_bytes)
+    if converted:
+        target_name = f"{Path(target_name).stem or 'clipboard'}.png"
 
     dst = managed_manual_media_path(base_dir, "image", target_name, default_ext=".png")
     dst.write_bytes(payload)
@@ -1192,6 +1210,60 @@ def _is_triage_candidate_message(msg: dict) -> bool:
     return True
 
 
+def _collect_exported_file_candidates(
+    messages: list[dict],
+    chat_dir: Path,
+) -> dict[str, list[dict]]:
+    """Index existing available exported files in the same chat by casefolded filename."""
+    indexed: dict[str, list[tuple[tuple[str, int], dict]]] = {}
+    for m_idx, msg in enumerate(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        media = msg.get("media") if isinstance(msg.get("media"), dict) else None
+        if not media or media.get("available") is not True:
+            continue
+        if media.get("triage_status") == "reused":
+            continue
+        rel_path = _normalize_rel_path(media.get("path"))
+        resolved = resolve_chat_media_path(chat_dir, rel_path)
+        if resolved is None or not resolved.is_file() or not rel_path:
+            continue
+
+        kind = _infer_media_kind(msg)
+        if kind != "file":
+            continue
+
+        media_name = str(media.get("name") or "").strip()
+        content = str(msg.get("content") or "").strip()
+        content_name = content[len("[文件]") :].strip() if content.startswith("[文件]") else ""
+        basename = Path(rel_path).name
+        display_name = media_name or content_name or basename
+        time_str = str(msg.get("time") or "").strip()
+        cand = {
+            "rel_path": rel_path,
+            "filename": display_name,
+            "time": time_str,
+            "sender": str(msg.get("sender") or "未知"),
+        }
+        names = {n.casefold() for n in (media_name, content_name, basename) if n}
+        for key_name in names:
+            indexed.setdefault(key_name, []).append(((time_str, m_idx), cand))
+
+    out: dict[str, list[dict]] = {}
+    for key_name, items in indexed.items():
+        items.sort(key=lambda pair: pair[0], reverse=True)
+        seen_paths: set[str] = set()
+        deduped: list[dict] = []
+        for _sort_k, cand in items:
+            rp = cand["rel_path"]
+            if rp in seen_paths:
+                continue
+            seen_paths.add(rp)
+            deduped.append(cand)
+        out[key_name] = deduped
+    return out
+
+
 def _build_triage_entry(
     messages: list[dict],
     idx: int,
@@ -1200,6 +1272,7 @@ def _build_triage_entry(
     skey: str,
     rec: dict | None,
     context_window: int,
+    duplicate_candidates: list[dict] | None = None,
 ) -> dict:
     media = msg.get("media") if isinstance(msg.get("media"), dict) else {}
     kind = _infer_media_kind(msg, rec)
@@ -1213,6 +1286,7 @@ def _build_triage_entry(
     before = [_format_context_item(messages[i], i) for i in range(max(0, idx - win), idx)]
     after = [_format_context_item(messages[i], i) for i in range(idx + 1, min(len(messages), idx + 1 + win))]
     cue_info = extract_wechat_locate_cue(messages, idx, msg)
+    cands = list(duplicate_candidates) if (triage_status == "pending" and duplicate_candidates) else []
     return {
         "key": skey,
         "dedup_key": list(msg_dedup_key(msg)),
@@ -1232,6 +1306,8 @@ def _build_triage_entry(
         "filename_cue": cue_info["filename_cue"],
         "cue_source": cue_info["cue_source"],
         "locate_hint": cue_info["locate_hint"],
+        "duplicate_candidates": cands,
+        "is_suspected_duplicate": bool(cands),
         "before_context": before,
         "after_context": after,
         "msg": msg,
@@ -1256,6 +1332,7 @@ def build_triage_entries(chat_dir: Path | str, context_window: int = 3) -> dict:
     messages = replay.messages
     records = replay.ledger.get("records") or {}
     missing_summary = export_range.summarize_missing_media(messages)
+    file_candidates_by_name = _collect_exported_file_candidates(messages, base_dir)
 
     entries: list[dict] = []
     counts = {"pending": 0, "ignored": 0, "manual": 0, "reused": 0, "total": 0}
@@ -1263,13 +1340,21 @@ def build_triage_entries(chat_dir: Path | str, context_window: int = 3) -> dict:
         if not isinstance(msg, dict) or not _is_triage_candidate_message(msg):
             continue
         skey = serialize_msg_key(msg)
+        rec = records.get(skey)
+        media = msg.get("media") if isinstance(msg.get("media"), dict) else {}
+        kind = _infer_media_kind(msg, rec)
+        fname = _extract_entry_filename(msg, media, kind, rec)
+        dup_cands: list[dict] = []
+        if fname and (kind == "file" or bool(media.get("name"))):
+            dup_cands = file_candidates_by_name.get(fname.casefold(), [])
         entry = _build_triage_entry(
             messages,
             idx,
             msg,
             skey=skey,
-            rec=records.get(skey),
+            rec=rec,
             context_window=context_window,
+            duplicate_candidates=dup_cands,
         )
         entries.append(entry)
         st = entry["triage_status"]
