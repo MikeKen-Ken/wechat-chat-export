@@ -1,0 +1,703 @@
+# -*- coding: utf-8 -*-
+"""Dedicated Attachment Triage dialog for cross-chat review, filtering, and batch actions."""
+from __future__ import annotations
+
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk
+
+import attachment_triage
+import ui_theme
+from window_utils import place_child_window
+
+KIND_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("all", "全部类型"),
+    ("image", "图片"),
+    ("file", "文件"),
+    ("voice", "语音"),
+    ("video", "视频"),
+)
+
+STATUS_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("pending", "待处理"),
+    ("ignored", "已忽略"),
+    ("resolved", "已处理"),
+    ("all", "全部"),
+)
+
+STATUS_DISPLAY_LABELS: dict[str, str] = {
+    "pending": "待处理",
+    "ignored": "已忽略",
+    "manual": "已手动补齐",
+    "reused": "已复用",
+}
+
+IGNORE_REASON_PRESETS: tuple[str, ...] = (
+    attachment_triage.DEFAULT_IGNORE_REASON,
+    "无用",
+    "重复",
+    "已过期",
+)
+
+
+def _format_chat_option_label(chat: dict) -> str:
+    name = str(chat.get("chat_name") or "未命名会话")
+    pending = int(chat.get("pending_count") or 0)
+    total_rec = int(chat.get("triage_record_count") or 0)
+    if pending > 0:
+        return f"{name}（待补 {pending} 项）"
+    return f"{name}（待补 0 / 已审 {total_rec} 项）"
+
+
+def _matches_status_filter(entry: dict, status_key: str) -> bool:
+    st = str(entry.get("triage_status") or "pending")
+    if status_key == "all":
+        return True
+    if status_key == "pending":
+        return st == "pending"
+    if status_key == "ignored":
+        return st == "ignored"
+    if status_key == "resolved":
+        return st in {"manual", "reused"}
+    return st == status_key
+
+
+class AttachmentTriageDialog(tk.Toplevel):
+    """Cross-chat Attachment Triage management dialog."""
+
+    def __init__(
+        self,
+        parent,
+        out_root: Path | str,
+        *,
+        initial_chat_dir: Path | str | None = None,
+        on_changed=None,
+        on_open_preview=None,
+        on_open_path=None,
+        modal: bool = True,
+    ):
+        super().__init__(parent)
+        self.withdraw()
+        self.title("待补附件管理")
+        self.minsize(920, 620)
+        self.transient(parent)
+
+        self.out_root = Path(out_root)
+        self._initial_chat_dir = Path(initial_chat_dir) if initial_chat_dir else None
+        self._on_changed = on_changed
+        self._on_open_preview = on_open_preview
+        self._on_open_path = on_open_path
+
+        self.chats: list[dict] = []
+        self.current_chat: dict | None = None
+        self.current_view: dict | None = None
+        self.all_entries: list[dict] = []
+        self.filtered_entries: list[dict] = []
+        self.entry_by_key: dict[str, dict] = {}
+        self._checked: set[str] = set()
+        self._last_anchor_key: str | None = None
+        self._chat_by_label: dict[str, dict] = {}
+        self._suppress_chat_combo = False
+
+        self._kind_key_by_label = {lbl: key for key, lbl in KIND_FILTER_OPTIONS}
+        self._status_key_by_label = {lbl: key for key, lbl in STATUS_FILTER_OPTIONS}
+
+        self.grid_rowconfigure(2, weight=3)
+        self.grid_rowconfigure(3, weight=2)
+        self.grid_columnconfigure(0, weight=1)
+
+        self._build_top_bar()
+        self._build_filter_bar()
+        self._build_list_panel()
+        self._build_context_panel()
+        self._build_actions_bar()
+
+        self._reload_chats(target_chat_dir=self._initial_chat_dir)
+        place_child_window(
+            self,
+            parent,
+            width=1060,
+            height=720,
+            min_size=(920, 620),
+            modal=modal,
+        )
+
+    def _build_top_bar(self) -> None:
+        top = ttk.Frame(self, padding=(12, 10, 12, 6))
+        top.grid(row=0, column=0, sticky="ew")
+        top.grid_columnconfigure(1, weight=1)
+
+        ttk.Label(top, text="切换会话：").grid(row=0, column=0, sticky="w")
+        self.chat_var = tk.StringVar()
+        self.chat_combo = ttk.Combobox(top, textvariable=self.chat_var, state="readonly")
+        self.chat_combo.grid(row=0, column=1, sticky="ew", padx=(6, 10))
+        self.chat_combo.bind("<<ComboboxSelected>>", self._on_chat_combo_selected)
+
+        self.chat_summary_var = tk.StringVar(value="")
+        ttk.Label(
+            top,
+            textvariable=self.chat_summary_var,
+            foreground=ui_theme.color("secondary"),
+        ).grid(row=0, column=2, sticky="e", padx=(0, 8))
+
+        self.open_folder_btn = ttk.Button(
+            top,
+            text="打开会话目录",
+            command=self._open_current_folder,
+        )
+        self.open_folder_btn.grid(row=0, column=3, sticky="e")
+
+    def _build_filter_bar(self) -> None:
+        bar = ttk.Frame(self, padding=(12, 0, 12, 6))
+        bar.grid(row=1, column=0, sticky="ew")
+        bar.grid_columnconfigure(5, weight=1)
+
+        ttk.Label(bar, text="类型：").grid(row=0, column=0, sticky="w")
+        self.kind_filter_var = tk.StringVar(value=KIND_FILTER_OPTIONS[0][1])
+        self.kind_combo = ttk.Combobox(
+            bar,
+            textvariable=self.kind_filter_var,
+            values=[lbl for _, lbl in KIND_FILTER_OPTIONS],
+            state="readonly",
+            width=10,
+        )
+        self.kind_combo.grid(row=0, column=1, padx=(4, 10), sticky="w")
+        self.kind_filter_var.trace_add("write", lambda *_: self._apply_filters())
+
+        ttk.Label(bar, text="状态：").grid(row=0, column=2, sticky="w")
+        self.status_filter_var = tk.StringVar(value=STATUS_FILTER_OPTIONS[0][1])
+        self.status_combo = ttk.Combobox(
+            bar,
+            textvariable=self.status_filter_var,
+            values=[lbl for _, lbl in STATUS_FILTER_OPTIONS],
+            state="readonly",
+            width=12,
+        )
+        self.status_combo.grid(row=0, column=3, padx=(4, 10), sticky="w")
+        self.status_filter_var.trace_add("write", lambda *_: self._apply_filters())
+
+        ttk.Label(bar, text="关键词：").grid(row=0, column=4, sticky="w")
+        self.keyword_var = tk.StringVar()
+        self.keyword_entry = ttk.Entry(bar, textvariable=self.keyword_var)
+        self.keyword_entry.grid(row=0, column=5, padx=(4, 10), sticky="ew")
+        self.keyword_var.trace_add("write", lambda *_: self._apply_filters())
+
+        ttk.Label(bar, text="日期：").grid(row=0, column=6, sticky="w")
+        self.date_var = tk.StringVar()
+        self.date_entry = ttk.Entry(bar, textvariable=self.date_var, width=13)
+        self.date_entry.grid(row=0, column=7, padx=(4, 8), sticky="w")
+        self.date_var.trace_add("write", lambda *_: self._apply_filters())
+
+        ttk.Button(bar, text="重置筛选", command=self._reset_filters).grid(row=0, column=8, padx=(0, 6))
+        ttk.Button(bar, text="全选当前筛选", command=self.select_all_filtered).grid(row=0, column=9, padx=(0, 4))
+        ttk.Button(bar, text="清空勾选", command=self.clear_checked).grid(row=0, column=10)
+
+    def _build_list_panel(self) -> None:
+        wrap = ttk.Frame(self, padding=(12, 0, 12, 6))
+        wrap.grid(row=2, column=0, sticky="nsew")
+        wrap.grid_rowconfigure(0, weight=1)
+        wrap.grid_columnconfigure(0, weight=1)
+
+        cols = ("checked", "time", "sender", "kind", "filename", "status", "reason")
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="extended")
+        self.tree.heading("checked", text="选中")
+        self.tree.heading("time", text="日期时间")
+        self.tree.heading("sender", text="发送者")
+        self.tree.heading("kind", text="类型")
+        self.tree.heading("filename", text="文件名 / 摘要")
+        self.tree.heading("status", text="状态")
+        self.tree.heading("reason", text="原因 / 备注")
+
+        self.tree.column("checked", width=52, anchor="center", stretch=False)
+        self.tree.column("time", width=148, anchor="center", stretch=False)
+        self.tree.column("sender", width=110, anchor="w")
+        self.tree.column("kind", width=60, anchor="center", stretch=False)
+        self.tree.column("filename", width=210, anchor="w")
+        self.tree.column("status", width=96, anchor="center", stretch=False)
+        self.tree.column("reason", width=220, anchor="w")
+
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
+        self.tree.bind("<space>", self._on_space_toggle)
+
+    def _build_context_panel(self) -> None:
+        frame = ttk.LabelFrame(self, text="前后 3 条聊天上下文", padding=(10, 6))
+        frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 6))
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        self.context_text = tk.Text(frame, height=9, wrap="word", state="disabled")
+        ui_theme.style_text_widget(self.context_text, font_size=9)
+        self.context_text.tag_configure("ctx_meta", foreground=ui_theme.color("muted"))
+        self.context_text.tag_configure("ctx_current", foreground=ui_theme.color("accent"), background=ui_theme.color("warn_bg"))
+        self.context_text.tag_configure("ctx_boundary", foreground=ui_theme.color("muted"))
+
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=self.context_text.yview)
+        self.context_text.configure(yscrollcommand=vsb.set)
+        self.context_text.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+
+    def _build_actions_bar(self) -> None:
+        footer = ttk.Frame(self, padding=(12, 4, 12, 12))
+        footer.grid(row=4, column=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+
+        # Cleanly separated action containers so Tickets 03 & 04 can extend without conflict.
+        actions_row = ttk.Frame(footer)
+        actions_row.grid(row=0, column=0, sticky="ew")
+
+        self.ignore_actions_frame = ttk.Frame(actions_row)
+        self.ignore_actions_frame.pack(side="left", fill="x")
+
+        self.locate_actions_frame = ttk.Frame(actions_row)
+        self.locate_actions_frame.pack(side="left", padx=(8, 0))
+
+        self.backfill_actions_frame = ttk.Frame(actions_row)
+        self.backfill_actions_frame.pack(side="left", padx=(8, 0))
+
+        ttk.Button(actions_row, text="关闭", command=self.destroy).pack(side="right")
+
+        self.ignore_reason_var = tk.StringVar(value=attachment_triage.DEFAULT_IGNORE_REASON)
+        ttk.Label(self.ignore_actions_frame, text="原因：").pack(side="left", padx=(0, 2))
+        self.reason_tag_buttons: list[ttk.Radiobutton] = []
+        for tag in IGNORE_REASON_PRESETS:
+            rb = ttk.Radiobutton(
+                self.ignore_actions_frame,
+                text=tag,
+                variable=self.ignore_reason_var,
+                value=tag,
+            )
+            rb.pack(side="left", padx=(0, 4))
+            self.reason_tag_buttons.append(rb)
+
+        self.ignore_selected_btn = ttk.Button(
+            self.ignore_actions_frame,
+            text="忽略所选",
+            command=self.ignore_selected,
+            style=ui_theme.accent_button_style(self.ignore_actions_frame),
+        )
+        self.ignore_selected_btn.pack(side="left", padx=(4, 6))
+
+        self.ignore_filtered_btn = ttk.Button(
+            self.ignore_actions_frame,
+            text="忽略当前筛选结果",
+            command=self.ignore_filtered,
+        )
+        self.ignore_filtered_btn.pack(side="left", padx=(0, 6))
+
+        self.restore_pending_btn = ttk.Button(
+            self.ignore_actions_frame,
+            text="恢复为待补",
+            command=self.restore_selected,
+        )
+        self.restore_pending_btn.pack(side="left")
+
+        status_row = ttk.Frame(footer)
+        status_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        status_row.grid_columnconfigure(0, weight=1)
+        self.status_var = tk.StringVar(value="")
+        self.status_label = ttk.Label(
+            status_row,
+            textvariable=self.status_var,
+            foreground=ui_theme.color("secondary"),
+        )
+        self.status_label.grid(row=0, column=0, sticky="w")
+
+    def _reload_chats(self, *, target_chat_dir: Path | str | None = None) -> None:
+        self.chats = attachment_triage.list_triage_chats(self.out_root)
+        self._chat_by_label = {}
+        labels: list[str] = []
+        for chat in self.chats:
+            lbl = _format_chat_option_label(chat)
+            while lbl in self._chat_by_label:
+                lbl = f"{lbl} ({Path(chat['chat_dir']).name})"
+            self._chat_by_label[lbl] = chat
+            labels.append(lbl)
+
+        self._suppress_chat_combo = True
+        try:
+            self.chat_combo.configure(values=labels)
+            chosen: dict | None = None
+            if target_chat_dir is not None:
+                try:
+                    target_res = Path(target_chat_dir).resolve()
+                    for chat in self.chats:
+                        if Path(chat["chat_dir"]).resolve() == target_res:
+                            chosen = chat
+                            break
+                except OSError:
+                    chosen = None
+            if chosen is None and self.chats:
+                chosen = self.chats[0]
+            if chosen is not None:
+                chosen_lbl = next(
+                    (lbl for lbl, c in self._chat_by_label.items() if c is chosen),
+                    labels[0],
+                )
+                self.chat_var.set(chosen_lbl)
+                self._load_chat_entries(chosen)
+            else:
+                self.chat_var.set("")
+                self.current_chat = None
+                self.current_view = None
+                self.all_entries = []
+                self.filtered_entries = []
+                self.entry_by_key = {}
+                self._checked.clear()
+                self._refresh_tree()
+                self.chat_summary_var.set("暂无待补或已审记录")
+                self.status_var.set("当前导出目录下暂无待补附件或审理记录。")
+        finally:
+            self._suppress_chat_combo = False
+
+    def select_chat(self, chat_dir: Path | str) -> bool:
+        """Switch active chat in the dialog to chat_dir without closing the window."""
+        target_res = Path(chat_dir).resolve()
+        for lbl, chat in self._chat_by_label.items():
+            if Path(chat["chat_dir"]).resolve() == target_res:
+                self._suppress_chat_combo = True
+                try:
+                    self.chat_var.set(lbl)
+                finally:
+                    self._suppress_chat_combo = False
+                self._load_chat_entries(chat)
+                return True
+        return False
+
+    def _on_chat_combo_selected(self, _event=None) -> None:
+        if self._suppress_chat_combo:
+            return
+        chat = self._chat_by_label.get(self.chat_var.get())
+        if chat is not None:
+            self._load_chat_entries(chat)
+
+    def _load_chat_entries(self, chat: dict) -> None:
+        self.current_chat = chat
+        self._checked.clear()
+        self._last_anchor_key = None
+        try:
+            view = attachment_triage.build_triage_entries(chat["chat_dir"], context_window=3)
+        except Exception as exc:
+            self.current_view = None
+            self.all_entries = []
+            self.entry_by_key = {}
+            self._apply_filters()
+            self.status_var.set(f"加载会话失败：{exc}")
+            return
+        self.current_view = view
+        self.all_entries = list(view.get("entries") or [])
+        self.entry_by_key = {e["key"]: e for e in self.all_entries}
+        counts = view.get("counts") or {}
+        resolved_n = int(counts.get("manual", 0)) + int(counts.get("reused", 0))
+        self.chat_summary_var.set(
+            f"待处理 {counts.get('pending', 0)} ｜ 已忽略 {counts.get('ignored', 0)} ｜ 已处理 {resolved_n}"
+        )
+        self._apply_filters()
+
+    def _reset_filters(self) -> None:
+        self.kind_filter_var.set(KIND_FILTER_OPTIONS[0][1])
+        self.status_filter_var.set(STATUS_FILTER_OPTIONS[0][1])
+        self.keyword_var.set("")
+        self.date_var.set("")
+
+    def _apply_filters(self) -> None:
+        kind_key = self._kind_key_by_label.get(self.kind_filter_var.get(), "all")
+        status_key = self._status_key_by_label.get(self.status_filter_var.get(), "pending")
+        kw = self.keyword_var.get().strip().casefold()
+        date_q = self.date_var.get().strip().casefold()
+
+        filtered: list[dict] = []
+        for entry in self.all_entries:
+            if kind_key != "all" and entry.get("kind") != kind_key:
+                continue
+            if not _matches_status_filter(entry, status_key):
+                continue
+            if date_q:
+                d_str = str(entry.get("date") or "").casefold()
+                t_str = str(entry.get("time") or "").casefold()
+                if date_q not in d_str and date_q not in t_str:
+                    continue
+            if kw:
+                msg_content = str((entry.get("msg") or {}).get("content") or "")
+                haystack = " ".join(
+                    [
+                        str(entry.get("sender") or ""),
+                        str(entry.get("filename") or ""),
+                        str(entry.get("reason") or ""),
+                        str(entry.get("triage_reason") or ""),
+                        str(entry.get("kind_label") or ""),
+                        msg_content,
+                    ]
+                ).casefold()
+                if kw not in haystack:
+                    continue
+            filtered.append(entry)
+
+        self.filtered_entries = filtered
+        visible_keys = {e["key"] for e in filtered}
+        self._checked.intersection_update(visible_keys)
+        self._refresh_tree()
+
+    def _refresh_tree(self) -> None:
+        prev_sel = list(self.tree.selection())
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+
+        for entry in self.filtered_entries:
+            key = entry["key"]
+            mark = "√" if key in self._checked else ""
+            st = entry.get("triage_status") or "pending"
+            st_lbl = STATUS_DISPLAY_LABELS.get(st, st)
+            filename = entry.get("filename") or f"[{entry.get('kind_label') or '附件'}]"
+            reason = (
+                entry.get("triage_reason")
+                if st == "ignored"
+                else (entry.get("triage_source") if st in {"manual", "reused"} else entry.get("reason"))
+            ) or ""
+            self.tree.insert(
+                "",
+                "end",
+                iid=key,
+                values=(
+                    mark,
+                    entry.get("time") or "",
+                    entry.get("sender") or "",
+                    entry.get("kind_label") or "",
+                    filename,
+                    st_lbl,
+                    reason,
+                ),
+            )
+
+        if self.filtered_entries:
+            target = next((iid for iid in prev_sel if iid in self.entry_by_key and self.tree.exists(iid)), None)
+            if target is None:
+                target = self.filtered_entries[0]["key"]
+            self.tree.selection_set(target)
+            self.tree.focus(target)
+            self._render_context_for_entry(self.entry_by_key.get(target))
+        else:
+            self._render_context_for_entry(None)
+        self._update_status_summary()
+
+    def _update_status_summary(self) -> None:
+        if self.current_chat is None:
+            return
+        self.status_var.set(
+            f"当前显示 {len(self.filtered_entries)}/{len(self.all_entries)} 项 ｜ 已勾选 {len(self._checked)} 项"
+        )
+
+    def _toggle_key(self, key: str, *, force: bool | None = None) -> None:
+        if not self.tree.exists(key):
+            return
+        if force is True:
+            self._checked.add(key)
+        elif force is False:
+            self._checked.discard(key)
+        elif key in self._checked:
+            self._checked.remove(key)
+        else:
+            self._checked.add(key)
+
+        vals = list(self.tree.item(key, "values"))
+        if vals:
+            vals[0] = "√" if key in self._checked else ""
+            self.tree.item(key, values=vals)
+        self._update_status_summary()
+
+    def _on_tree_click(self, event) -> None:
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        col = self.tree.identify_column(event.x)
+        shift_held = bool(getattr(event, "state", 0) & 0x0001)
+        if shift_held and self._last_anchor_key and self.tree.exists(self._last_anchor_key):
+            order = [e["key"] for e in self.filtered_entries]
+            if row_id in order and self._last_anchor_key in order:
+                a, b = order.index(self._last_anchor_key), order.index(row_id)
+                lo, hi = min(a, b), max(a, b)
+                for k in order[lo : hi + 1]:
+                    self._toggle_key(k, force=True)
+                self._last_anchor_key = row_id
+                return
+        self._last_anchor_key = row_id
+        if col == "#1":
+            self._toggle_key(row_id)
+
+    def _on_space_toggle(self, _event=None) -> str:
+        sel = list(self.tree.selection()) or ([self.tree.focus()] if self.tree.focus() else [])
+        for iid in sel:
+            if iid:
+                self._toggle_key(iid)
+        return "break"
+
+    def select_all_filtered(self) -> None:
+        for entry in self.filtered_entries:
+            self._checked.add(entry["key"])
+        self._refresh_tree()
+
+    def clear_checked(self) -> None:
+        self._checked.clear()
+        self._refresh_tree()
+
+    def selected_entry(self) -> dict | None:
+        sel = self.tree.selection()
+        if sel:
+            return self.entry_by_key.get(sel[0])
+        foc = self.tree.focus()
+        if foc:
+            return self.entry_by_key.get(foc)
+        return None
+
+    def _on_tree_select(self, _event=None) -> None:
+        self._render_context_for_entry(self.selected_entry())
+
+    def _render_context_for_entry(self, entry: dict | None) -> None:
+        self.context_text.configure(state="normal")
+        self.context_text.delete("1.0", "end")
+        if entry is None:
+            self.context_text.insert("end", "（未选中任何附件条目）", "ctx_boundary")
+            self.context_text.configure(state="disabled")
+            return
+
+        before = entry.get("before_context") or []
+        after = entry.get("after_context") or []
+
+        if not before:
+            self.context_text.insert("end", "── 已到会话第一条消息 ──\n", "ctx_boundary")
+        for item in before:
+            self.context_text.insert("end", f"[{item['time']}] {item['sender']}：", "ctx_meta")
+            self.context_text.insert("end", f"{item['display']}\n")
+
+        fname = f" {entry['filename']}" if entry.get("filename") else ""
+        st_lbl = STATUS_DISPLAY_LABELS.get(entry.get("triage_status") or "pending", "")
+        cur_line = f"▶ [{entry['time']}] {entry['sender']}：[{entry['kind_label']}{fname}]（{st_lbl}｜{entry.get('reason') or ''}）\n"
+        self.context_text.insert("end", cur_line, "ctx_current")
+
+        for item in after:
+            self.context_text.insert("end", f"[{item['time']}] {item['sender']}：", "ctx_meta")
+            self.context_text.insert("end", f"{item['display']}\n")
+        if not after:
+            self.context_text.insert("end", "── 已到会话最后一条消息 ──\n", "ctx_boundary")
+
+        self.context_text.configure(state="disabled")
+
+    def get_context_text(self) -> str:
+        return self.context_text.get("1.0", "end-1c")
+
+    def _open_current_folder(self) -> None:
+        if self.current_chat and self._on_open_path:
+            self._on_open_path(Path(self.current_chat["chat_dir"]))
+
+    def _target_entries_for_action(self) -> list[dict]:
+        checked_targets = [e for e in self.filtered_entries if e["key"] in self._checked]
+        if checked_targets:
+            return checked_targets
+        selected_keys = set(self.tree.selection())
+        if selected_keys:
+            return [e for e in self.filtered_entries if e["key"] in selected_keys]
+        foc = self.tree.focus()
+        if foc and foc in self.entry_by_key:
+            return [self.entry_by_key[foc]]
+        return []
+
+    def _commit_chat_mutation(self, mutator_fn, *, success_msg: str) -> bool:
+        if not self.current_chat:
+            self.status_var.set("当前没有可操作的会话。")
+            return False
+        chat_dir = Path(self.current_chat["chat_dir"])
+        username = self.current_chat.get("username") or None
+        try:
+            mutator_fn(chat_dir, username)
+        except Exception as exc:
+            self.status_var.set(f"操作失败：{exc}")
+            return False
+        self._reload_chats(target_chat_dir=chat_dir)
+        self.status_var.set(success_msg)
+        if self._on_changed:
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return True
+
+    def _ignore_entries(self, targets: list[dict], *, empty_msg: str) -> None:
+        if not targets:
+            self.status_var.set(empty_msg)
+            return
+        reason = (self.ignore_reason_var.get() or "").strip() or attachment_triage.DEFAULT_IGNORE_REASON
+        msgs = [e.get("msg") or e["dedup_key"] for e in targets]
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.ignore_messages(
+                chat_dir,
+                msgs,
+                reason=reason,
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg=f"已忽略 {len(targets)} 项（原因：{reason}），已同步导出产物。",
+        )
+
+    def ignore_selected(self) -> None:
+        """Immediately ignore checked/selected attachments with zero confirmation modal."""
+        self._ignore_entries(
+            self._target_entries_for_action(),
+            empty_msg="请先勾选或选中要忽略的条目。",
+        )
+
+    def ignore_filtered(self) -> None:
+        """Immediately ignore all currently filtered attachments with zero confirmation modal."""
+        self._ignore_entries(
+            list(self.filtered_entries),
+            empty_msg="当前筛选结果为空，没有可忽略的条目。",
+        )
+
+    def restore_selected(self) -> None:
+        """Restore checked/selected triaged attachments back to Pending Attachment state."""
+        targets = [
+            e
+            for e in self._target_entries_for_action()
+            if e.get("triage_status") in attachment_triage.VALID_STATUSES
+        ]
+        if not targets:
+            self.status_var.set("请先勾选或选中已忽略/已处理的条目以恢复为待补。")
+            return
+        msgs = [e.get("msg") or e["dedup_key"] for e in targets]
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.restore_messages_pending(
+                chat_dir,
+                msgs,
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg=f"已将 {len(targets)} 项恢复为待补附件，已同步导出产物。",
+        )
+
+
+def open_triage_dialog(
+    parent,
+    out_root: Path | str,
+    initial_chat_dir: Path | str | None = None,
+    on_changed=None,
+    *,
+    on_open_preview=None,
+    on_open_path=None,
+    modal: bool = True,
+) -> AttachmentTriageDialog:
+    """Create and display the AttachmentTriageDialog."""
+    return AttachmentTriageDialog(
+        parent,
+        out_root,
+        initial_chat_dir=initial_chat_dir,
+        on_changed=on_changed,
+        on_open_preview=on_open_preview,
+        on_open_path=on_open_path,
+        modal=modal,
+    )
