@@ -1087,5 +1087,279 @@ class ExporterCoreTriageIntegrationTests(unittest.TestCase):
         self.assertTrue(res3["no_new_messages"])
 
 
+class TriageViewModelTests(unittest.TestCase):
+    def _write_chat(self, out_root: Path, dir_name: str, chat_name: str, messages: list[dict], *, is_group: bool = False) -> Path:
+        cdir = out_root / dir_name
+        cdir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "chat_name": chat_name,
+            "chat_type": "group" if is_group else "private",
+            "message_count": len(messages),
+            "messages": messages,
+        }
+        (cdir / "chat_full_parsed.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8-sig",
+        )
+        return cdir
+
+    def test_list_triage_chats_filters_and_counts_accurately(self):
+        import attachment_triage
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            self.assertEqual(attachment_triage.list_triage_chats(out_root / "missing"), [])
+
+            # Chat A: 1 pending image + 1 voice with transcript (exempt) -> pending=1
+            self._write_chat(
+                out_root,
+                "客户A",
+                "客户A",
+                [
+                    {
+                        "server_id": "101",
+                        "time": "2026-12-01 10:00:00",
+                        "sender": "客户A",
+                        "type": "图片",
+                        "type_code": 3,
+                        "content": "[图片]",
+                        "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+                    },
+                    {
+                        "server_id": "102",
+                        "time": "2026-12-01 10:01:00",
+                        "sender": "客户A",
+                        "type": "语音",
+                        "type_code": 34,
+                        "content": "[语音]",
+                        "transcript": "转写已存在",
+                        "media": {"kind": "voice", "available": False, "path": None, "reason": "未找到语音数据"},
+                    },
+                ],
+            )
+
+            # Chat B: 0 pending, but has 1 ignored record -> included with pending=0, triage_record_count=1
+            chat_b = self._write_chat(
+                out_root,
+                "产品群",
+                "产品群",
+                [
+                    {
+                        "server_id": "201",
+                        "time": "2026-12-02 11:00:00",
+                        "sender": "张三",
+                        "type": "文件",
+                        "type_code": 49,
+                        "content": "[文件] 报价.pdf",
+                        "media": {"kind": "file", "name": "报价.pdf", "available": False, "path": None, "reason": "缓存缺失"},
+                    }
+                ],
+                is_group=True,
+            )
+            attachment_triage.save_triage_ledger(
+                chat_b,
+                {
+                    "version": 1,
+                    "records": {
+                        '["srv","201"]': {
+                            "status": "ignored",
+                            "reason": "重复",
+                            "path": None,
+                            "kind": "file",
+                            "filename": "报价.pdf",
+                            "source": "",
+                            "updated_at": "2026-12-02 12:00:00",
+                        }
+                    },
+                },
+            )
+
+            # Chat C: completely clean -> excluded
+            self._write_chat(
+                out_root,
+                "干净好友",
+                "干净好友",
+                [
+                    {
+                        "server_id": "301",
+                        "time": "2026-12-03 09:00:00",
+                        "sender": "干净好友",
+                        "type": "文本",
+                        "type_code": 1,
+                        "content": "你好",
+                    }
+                ],
+            )
+
+            # Corrupt dir & non-chat dir -> ignored gracefully
+            (out_root / "broken").mkdir()
+            (out_root / "broken" / "chat_full_parsed.json").write_text("{bad", encoding="utf-8")
+
+            export_range.save_watermark(
+                out_root,
+                "wxid_client_a",
+                {"chat_name": "客户A", "output_dir_name": "客户A"},
+            )
+
+            chats = attachment_triage.list_triage_chats(out_root)
+            self.assertEqual([c["chat_name"] for c in chats], ["客户A", "产品群"])
+            self.assertEqual(chats[0]["username"], "wxid_client_a")
+            self.assertEqual(chats[0]["pending_count"], 1)
+            self.assertEqual(chats[0]["triage_record_count"], 0)
+            self.assertFalse(chats[0]["is_group"])
+            self.assertEqual(chats[1]["pending_count"], 0)
+            self.assertEqual(chats[1]["triage_record_count"], 1)
+            self.assertEqual(chats[1]["ignored_count"], 1)
+            self.assertTrue(chats[1]["is_group"])
+
+    def test_build_triage_entries_includes_context_boundaries_and_statuses(self):
+        import attachment_triage
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            chat_dir = self._write_chat(
+                out_root,
+                "项目群",
+                "项目群",
+                [
+                    {
+                        "server_id": "1",
+                        "time": "2026-12-01 09:00:00",
+                        "sender": "张三",
+                        "type": "图片",
+                        "type_code": 3,
+                        "content": "[图片]",
+                        "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+                    },
+                    {
+                        "server_id": "2",
+                        "time": "2026-12-01 09:01:00",
+                        "sender": "李四",
+                        "type": "文本",
+                        "type_code": 1,
+                        "content": "这张图是什么",
+                    },
+                    {
+                        "server_id": "3",
+                        "time": "2026-12-01 09:02:00",
+                        "sender": "张三",
+                        "type": "语音",
+                        "type_code": 34,
+                        "content": "[语音]",
+                        "transcript": "是昨天的截图",
+                        "media": {"kind": "voice", "available": False, "path": None, "reason": "未找到语音数据"},
+                    },
+                    {
+                        "server_id": "4",
+                        "time": "2026-12-01 09:03:00",
+                        "sender": "王五",
+                        "type": "视频号",
+                        "type_code": 49,
+                        "content": "[视频号] 分享",
+                        "media": {"kind": "video", "available": False, "path": None, "source": "finder_feed"},
+                    },
+                    {
+                        "server_id": "5",
+                        "time": "2026-12-02 10:00:00",
+                        "sender": "李四",
+                        "type": "文件",
+                        "type_code": 49,
+                        "content": "[文件] 方案.docx",
+                        "media": {"kind": "file", "name": "方案.docx", "available": False, "path": None, "reason": "缓存未找到"},
+                    },
+                    {
+                        "server_id": "6",
+                        "time": "2026-12-02 10:05:00",
+                        "sender": "张三",
+                        "type": "图片",
+                        "type_code": 3,
+                        "content": "[图片]",
+                        "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+                    },
+                    {
+                        "server_id": "7",
+                        "time": "2026-12-02 10:10:00",
+                        "sender": "王五",
+                        "type": "视频",
+                        "type_code": 43,
+                        "content": "[视频]",
+                        "media": {"kind": "video", "available": False, "path": None, "reason": "视频未下载"},
+                    },
+                ],
+                is_group=True,
+            )
+            manual_img = chat_dir / "media" / "images" / "triage_manual_x_clip.png"
+            manual_img.parent.mkdir(parents=True, exist_ok=True)
+            manual_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            attachment_triage.save_triage_ledger(
+                chat_dir,
+                {
+                    "version": 1,
+                    "records": {
+                        '["srv","5"]': {
+                            "status": "ignored",
+                            "reason": "重复",
+                            "path": None,
+                            "kind": "file",
+                            "filename": "方案.docx",
+                            "source": "",
+                            "updated_at": "2026-12-02 11:00:00",
+                        },
+                        '["srv","6"]': {
+                            "status": "manual",
+                            "reason": "",
+                            "path": "media/images/triage_manual_x_clip.png",
+                            "kind": "image",
+                            "filename": "clip.png",
+                            "source": "manual_clipboard",
+                            "updated_at": "2026-12-02 11:05:00",
+                        },
+                    },
+                },
+            )
+
+            view = attachment_triage.build_triage_entries(chat_dir, context_window=3)
+            self.assertEqual(view["chat_name"], "项目群")
+            self.assertEqual(view["pending_count"], 2)
+            self.assertEqual(view["counts"], {"pending": 2, "ignored": 1, "manual": 1, "reused": 0, "total": 4})
+
+            entries = view["entries"]
+            self.assertEqual([e["msg_index"] for e in entries], [0, 4, 5, 6])
+
+            # Boundary start entry (msg_index=0)
+            e0 = entries[0]
+            self.assertEqual(e0["key"], '["srv","1"]')
+            self.assertEqual(e0["date"], "2026-12-01")
+            self.assertEqual(e0["kind"], "image")
+            self.assertEqual(e0["kind_label"], "图片")
+            self.assertEqual(e0["triage_status"], "pending")
+            self.assertEqual(e0["before_context"], [])
+            self.assertEqual([c["msg_index"] for c in e0["after_context"]], [1, 2, 3])
+            self.assertIn("是昨天的截图", e0["after_context"][1]["display"])
+
+            # Ignored file entry (msg_index=4)
+            e4 = entries[1]
+            self.assertEqual(e4["kind"], "file")
+            self.assertEqual(e4["filename"], "方案.docx")
+            self.assertEqual(e4["triage_status"], "ignored")
+            self.assertEqual(e4["triage_reason"], "重复")
+            self.assertEqual([c["msg_index"] for c in e4["before_context"]], [1, 2, 3])
+            self.assertEqual([c["msg_index"] for c in e4["after_context"]], [5, 6])
+
+            # Manual image entry (msg_index=5)
+            e5 = entries[2]
+            self.assertEqual(e5["triage_status"], "manual")
+            self.assertEqual(e5["triage_source"], "manual_clipboard")
+            self.assertEqual(e5["media_path"], "media/images/triage_manual_x_clip.png")
+
+            # Boundary end entry (msg_index=6)
+            e6 = entries[3]
+            self.assertEqual(e6["kind"], "video")
+            self.assertEqual(e6["triage_status"], "pending")
+            self.assertEqual([c["msg_index"] for c in e6["before_context"]], [3, 4, 5])
+            self.assertEqual(e6["after_context"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
