@@ -243,6 +243,19 @@ def capture_window_bounds(win) -> dict[str, int] | None:
     return {"w": w, "h": h, "x": x, "y": y}
 
 
+def resolve_active_modal_parent(parent):
+    """Return (active_modal_toplevel, True) if an active Tk grab exists, else (parent, False)."""
+    if parent is None:
+        return None, False
+    try:
+        cur = parent.grab_current()
+        if cur is not None and cur.winfo_exists():
+            return cur.winfo_toplevel(), True
+    except Exception:
+        pass
+    return parent, False
+
+
 def place_child_window(
     win,
     parent,
@@ -292,10 +305,30 @@ def place_child_window(
     win.deiconify()
     win.lift()
     if modal:
+        prev_grab = None
+        try:
+            cur = win.grab_current()
+            if cur is not None and cur is not win and cur.winfo_exists():
+                prev_grab = cur
+        except Exception:
+            prev_grab = None
         try:
             win.grab_set()
         except Exception:
             pass
+        if prev_grab is not None:
+            def _restore_prev_grab(event, _win=win, _prev=prev_grab):
+                if getattr(event, "widget", None) is not _win:
+                    return
+                try:
+                    if _prev.winfo_exists():
+                        _prev.grab_set()
+                        if _prev.winfo_viewable():
+                            _prev.lift()
+                except Exception:
+                    pass
+
+            win.bind("<Destroy>", _restore_prev_grab, add="+")
     return w, h, x, y
 
 

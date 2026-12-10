@@ -2,6 +2,7 @@
 import json
 import sys
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ import app_triage_ui
 import attachment_triage
 import export_range
 import preview
+import window_utils
 
 
 class WechatLocateCueTests(unittest.TestCase):
@@ -502,6 +504,191 @@ class TriageDialogLocateActionsTests(unittest.TestCase):
                 win.destroy()
             finally:
                 dlg_default.destroy()
+
+
+class ChatPreviewWindowedPaginationAndModalGrabTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self._env_patch = patch.dict("os.environ", {"WCE_UI_THEME": "light"})
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def tearDown(self):
+        try:
+            self.root.update_idletasks()
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def test_large_chat_target_jump_uses_bounded_window_and_no_frame_separators(self):
+        total = 5000
+        messages = [
+            {
+                "server_id": str(10000 + i),
+                "time": f"2026-12-{(i // 300) + 1:02d} {(i % 24):02d}:{(i % 60):02d}:00",
+                "sender": "张三" if i % 2 == 0 else "我",
+                "type": "文本",
+                "type_code": 1,
+                "content": f"第{i}条测试历史消息",
+            }
+            for i in range(total)
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            json_path = Path(td) / "chat_full_parsed.json"
+            json_path.write_text(
+                json.dumps({"chat_name": "大群", "messages": messages}, ensure_ascii=False),
+                encoding="utf-8-sig",
+            )
+
+            t0 = time.perf_counter()
+            win = preview.open_chat_preview(self.root, json_path, target_msg_index=5)
+            elapsed = time.perf_counter() - t0
+            self.assertIsNotNone(win)
+            try:
+                win.update_idletasks()
+                self.assertEqual(win.start_index, 0)
+                self.assertEqual(win.end_index, win.PAGE_SIZE)
+                self.assertEqual(len(win.separator_widgets), 0)
+                self.assertLess(elapsed, 2.0)
+
+                hl = win.text.tag_ranges("target_highlight")
+                self.assertTrue(hl)
+                self.assertIn("第5条测试历史消息", win.text.get(hl[0], hl[1]))
+
+                # Verify _load_newer paginates forward and caps rendered window <= MAX_WINDOW_SIZE
+                for _ in range(7):
+                    win._load_newer()
+                self.assertLessEqual(win.end_index - win.start_index, win.MAX_WINDOW_SIZE)
+                self.assertGreater(win.end_index, win.PAGE_SIZE)
+            finally:
+                win.destroy()
+
+    def test_modal_triage_and_history_dialogs_hand_over_and_restore_grab(self):
+        import app as gui_app
+
+        messages = [
+            {
+                "server_id": "501",
+                "time": "2026-12-01 10:00:00",
+                "sender": "客户A",
+                "type": "图片",
+                "type_code": 3,
+                "content": "[图片]",
+                "media": {"kind": "image", "available": False, "path": None, "reason": "未下载原图"},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            chat_dir = out_root / "客户A"
+            chat_dir.mkdir(parents=True)
+            json_path = chat_dir / "chat_full_parsed.json"
+            json_path.write_text(
+                json.dumps({"chat_name": "客户A", "messages": messages}, ensure_ascii=False),
+                encoding="utf-8-sig",
+            )
+
+            # 1. AttachmentTriageDialog (modal=True) -> open_chat_preview(self.root, ...)
+            dlg = app_triage_ui.open_triage_dialog(
+                self.root,
+                out_root,
+                on_open_preview=lambda jp, **kw: preview.open_chat_preview(self.root, jp, **kw),
+                modal=True,
+            )
+            dlg.update_idletasks()
+            self.assertIs(self.root.grab_current(), dlg)
+
+            pwin = dlg.open_selected_preview()
+            self.assertIsInstance(pwin, preview.ChatPreview)
+            pwin.update_idletasks()
+            self.assertTrue(pwin._is_modal)
+            self.assertIs(self.root.grab_current(), pwin)
+            self.assertEqual(pwin.winfo_parent(), str(dlg))
+
+            pwin.destroy()
+            self.root.update_idletasks()
+            self.assertIs(self.root.grab_current(), dlg)
+
+            dlg.destroy()
+            self.root.update_idletasks()
+            self.assertIsNone(self.root.grab_current())
+
+            # 2. _ExportHistoryDialog (modal=True) -> _preview()
+            records = [
+                {
+                    "chat_name": "客户A",
+                    "username": "wxid_a",
+                    "is_group": False,
+                    "count": 1,
+                    "last_time": "2026-12-01 10:00:00",
+                    "missing_media_count": 1,
+                    "est_range": "",
+                    "updated_at": "2026-12-01 10:01:00",
+                    "chat_dir": str(chat_dir),
+                    "json_path": str(json_path),
+                }
+            ]
+            opened_previews = []
+            hdlg = gui_app._ExportHistoryDialog(
+                self.root,
+                records,
+                on_preview=lambda jp, **kw: opened_previews.append(preview.open_chat_preview(self.root, jp, **kw)),
+                on_open_path=lambda _p: None,
+                out_root=out_root,
+            )
+            hdlg.update_idletasks()
+            self.assertIs(self.root.grab_current(), hdlg)
+
+            hdlg._preview()
+            self.assertEqual(len(opened_previews), 1)
+            hpwin = opened_previews[0]
+            hpwin.update_idletasks()
+            self.assertIs(self.root.grab_current(), hpwin)
+            self.assertEqual(hpwin.winfo_parent(), str(hdlg))
+
+            hpwin.destroy()
+            self.root.update_idletasks()
+            self.assertIs(self.root.grab_current(), hdlg)
+
+            hdlg.destroy()
+            self.root.update_idletasks()
+            self.assertIsNone(self.root.grab_current())
+
+            # 3. Non-modal open from main root keeps modal=False and no grab
+            plain = preview.open_chat_preview(self.root, json_path)
+            plain.update_idletasks()
+            self.assertFalse(plain._is_modal)
+            self.assertIsNone(self.root.grab_current())
+            plain.destroy()
+
+    def test_three_level_nested_modal_grab_restores_in_lifo_order(self):
+        w1 = tk.Toplevel(self.root)
+        w1.withdraw()
+        window_utils.place_child_window(w1, self.root, width=300, height=200, modal=True)
+        self.assertIs(self.root.grab_current(), w1)
+
+        w2 = tk.Toplevel(w1)
+        w2.withdraw()
+        window_utils.place_child_window(w2, w1, width=260, height=180, modal=True)
+        self.assertIs(self.root.grab_current(), w2)
+
+        w3 = tk.Toplevel(w2)
+        w3.withdraw()
+        window_utils.place_child_window(w3, w2, width=220, height=160, modal=True)
+        self.assertIs(self.root.grab_current(), w3)
+
+        w3.destroy()
+        self.root.update_idletasks()
+        self.assertIs(self.root.grab_current(), w2)
+
+        w2.destroy()
+        self.root.update_idletasks()
+        self.assertIs(self.root.grab_current(), w1)
+
+        w1.destroy()
+        self.root.update_idletasks()
+        self.assertIsNone(self.root.grab_current())
 
 
 if __name__ == "__main__":

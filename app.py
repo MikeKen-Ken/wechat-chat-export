@@ -61,6 +61,7 @@ from window_utils import (
     format_tk_geometry,
     place_child_window,
     place_main_window,
+    resolve_active_modal_parent,
 )
 
 APP_TITLE = "微信聊天导出给大模型"
@@ -1784,13 +1785,14 @@ class App(tk.Tk):
             self.voices_var.set(True)
 
     def _open_local_path(self, path: Path):
+        dlg_parent, _ = resolve_active_modal_parent(self)
         if not path.exists():
-            messagebox.showwarning(APP_TITLE, f"路径不存在：\n{path}", parent=self)
+            messagebox.showwarning(APP_TITLE, f"路径不存在：\n{path}", parent=dlg_parent)
             return
         try:
             os.startfile(str(path))
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"无法打开：\n{exc}", parent=self)
+            messagebox.showerror(APP_TITLE, f"无法打开：\n{exc}", parent=dlg_parent)
 
     def open_ai_file(self):
         target = self._resolve_current_ai_target()
