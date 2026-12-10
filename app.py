@@ -41,6 +41,7 @@ from preview import open_chat_preview
 from app_log_ui import EventLogDialog
 from app_range_ui import ExportScopePanel
 from app_schedule_ui import ScheduleDialog
+from app_triage_ui import open_triage_dialog
 from event_log import append_event, event_log_dir, read_events, summarize_events
 from scheduler import (
     describe_schedule_triggers,
@@ -402,6 +403,10 @@ class _ExportHistoryDialog(tk.Toplevel):
         on_preview,
         on_open_path,
         existing_keys: set[tuple[str, str]] | None = None,
+        *,
+        out_root: Path | str | None = None,
+        on_reload_records=None,
+        on_changed=None,
     ):
         super().__init__(parent)
         self.withdraw()
@@ -417,6 +422,9 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.selected_records: list[dict] = []
         self._on_preview = on_preview
         self._on_open_path = on_open_path
+        self._out_root = Path(out_root) if out_root else None
+        self._on_reload_records = on_reload_records
+        self._on_changed = on_changed
 
         existing = existing_keys or set()
         for idx, rec in enumerate(self.all_records):
@@ -477,16 +485,18 @@ class _ExportHistoryDialog(tk.Toplevel):
         self.count_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(btns, text="打开 AI 精简版", command=self._open_ai_file).grid(row=0, column=1, padx=(0, 6))
         ttk.Button(btns, text="预览聊天", command=self._preview).grid(row=0, column=2, padx=(0, 6))
-        ttk.Button(btns, text="待下载清单", command=self._open_missing_report).grid(row=0, column=3, padx=(0, 6))
-        ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=4, padx=(0, 6))
+        self.triage_btn = ttk.Button(btns, text="待补附件管理…", command=self._open_triage)
+        self.triage_btn.grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(btns, text="待下载清单", command=self._open_missing_report).grid(row=0, column=4, padx=(0, 6))
+        ttk.Button(btns, text="打开文件夹", command=self._open_dir).grid(row=0, column=5, padx=(0, 6))
         self.choose_btn = ttk.Button(
             btns,
             text="选中并续导新增",
             command=self._choose_incremental,
             style=ui_theme.accent_button_style(btns),
         )
-        self.choose_btn.grid(row=0, column=5, padx=(0, 6))
-        ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=6)
+        self.choose_btn.grid(row=0, column=6, padx=(0, 6))
+        ttk.Button(btns, text="关闭", command=self.destroy).grid(row=0, column=7)
 
         self._refresh()
         if self.filtered_indices:
@@ -670,6 +680,55 @@ class _ExportHistoryDialog(tk.Toplevel):
         else:
             messagebox.showinfo("历史导出记录", "该会话文件夹不存在或已被移动。", parent=self)
 
+    def _handle_triage_changed(self):
+        checked_keys = {
+            _chat_identity_key(
+                self.all_records[idx].get("chat_name") or "",
+                self.all_records[idx].get("username") or "",
+            )
+            for idx in self._checked
+            if 0 <= idx < len(self.all_records)
+        }
+        reloaded = None
+        if self._on_reload_records is not None:
+            reloaded = self._on_reload_records()
+        elif self._out_root is not None:
+            reloaded = list_export_history(self._out_root)
+        if reloaded is not None:
+            self.all_records = list(reloaded)
+            self._checked = {
+                idx
+                for idx, rec in enumerate(self.all_records)
+                if _chat_identity_key(rec.get("chat_name") or "", rec.get("username") or "") in checked_keys
+            }
+        self._refresh()
+        if self._on_changed is not None:
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+
+    def _open_triage(self, *, wait: bool = True):
+        rec = self._current()
+        out_root = self._out_root
+        if out_root is None and rec and rec.get("chat_dir"):
+            out_root = Path(rec["chat_dir"]).parent
+        if out_root is None:
+            messagebox.showinfo("历史导出记录", "未能确定导出输出目录，无法打开待补附件管理。", parent=self)
+            return None
+        dlg = open_triage_dialog(
+            self,
+            out_root,
+            initial_chat_dir=rec.get("chat_dir") if rec else None,
+            on_changed=self._handle_triage_changed,
+            on_open_preview=lambda jp, **_kw: self._on_preview(jp),
+            on_open_path=self._on_open_path,
+            modal=wait,
+        )
+        if wait:
+            self.wait_window(dlg)
+        return dlg
+
 
 def _format_missing_media_popup_note(
     missing_summary: dict | None,
@@ -688,7 +747,7 @@ def _format_missing_media_popup_note(
         notes.append(
             f"\n\n📌 待补下载附件提醒（共 {total_missing} 项，涉及 {day_n} 天）：\n"
             + "\n".join(bullet_lines)
-            + f"\n请在电脑微信中按以上日期点开原图/文件/视频加载，完成后直接再点一次导出（默认自动增量）即可自动补齐。\n（完整明细已保存至：{rep_name}）"
+            + f"\n请在电脑微信中按以上日期点开原图/文件/视频加载后重导，或在「待补附件管理」中查看上下文、一键忽略无需补齐项或手动补齐。\n（完整明细已保存至：{rep_name}）"
         )
     if gap_dates:
         notes.append(
@@ -824,12 +883,23 @@ class App(tk.Tk):
         )
         self.history_status_label.grid(row=0, column=0, sticky="w")
 
+        self.triage_btn = ttk.Button(
+            selection_area,
+            text="待补附件管理…",
+            command=self.open_attachment_triage,
+        )
+        self.triage_btn.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        _ToolTip(
+            self.triage_btn,
+            "集中查看各会话未缓存的待补附件及前后 3 条聊天上下文，支持一键批量忽略或恢复为待补。",
+        )
+
         self.multi_sel_frame = ttk.LabelFrame(
             selection_area,
             text="已选导出会话清单",
             padding=(8, 6),
         )
-        self.multi_sel_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.multi_sel_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.multi_sel_frame.grid_columnconfigure(0, weight=1)
 
         mbar = ttk.Frame(self.multi_sel_frame)
@@ -1492,7 +1562,7 @@ class App(tk.Tk):
                 iid=str(idx),
                 values=(kind, name, uname, hist_str),
             )
-        self.multi_sel_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.multi_sel_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
     def _remove_selected_from_multi(self, from_key: bool = False):
         sel = sorted((int(i) for i in self.multi_sel_tree.selection()), reverse=True)
@@ -1702,12 +1772,16 @@ class App(tk.Tk):
                 parent=self,
             )
             return
+        out_root = Path(self.out_var.get().strip() or str(app_dir() / "exports"))
         dlg = _ExportHistoryDialog(
             self,
             self._history_records,
             on_preview=lambda jp: open_chat_preview(self, jp),
             on_open_path=self._open_local_path,
             existing_keys=self._selected_identity_keys(),
+            out_root=out_root,
+            on_reload_records=lambda: list_export_history(out_root),
+            on_changed=self._refresh_history_and_combo,
         )
         self.wait_window(dlg)
         selected_recs = list(getattr(dlg, "selected_records", None) or [])
@@ -1844,6 +1918,55 @@ class App(tk.Tk):
         dlg = EventLogDialog(self)
         self.wait_window(dlg)
         self._refresh_daily_health_banner()
+
+    def open_attachment_triage(
+        self,
+        initial_chat_dir: Path | str | None = None,
+        *,
+        wait: bool = True,
+    ):
+        out_root = Path(self.out_var.get().strip() or str(app_dir() / "exports"))
+        target_dir = initial_chat_dir
+        if target_dir is None:
+            rec = self._current_history_record()
+            if rec and rec.get("chat_dir"):
+                target_dir = rec["chat_dir"]
+        dlg = open_triage_dialog(
+            self,
+            out_root,
+            initial_chat_dir=target_dir,
+            on_changed=self._refresh_history_and_combo,
+            on_open_preview=lambda jp, **_kw: open_chat_preview(self, jp),
+            on_open_path=self._open_local_path,
+            modal=wait,
+        )
+        if wait:
+            self.wait_window(dlg)
+        return dlg
+
+    def _show_export_complete_prompt(
+        self,
+        title: str,
+        message: str,
+        *,
+        has_pending_attachments: bool = False,
+        initial_chat_dir: Path | str | None = None,
+        is_warning: bool = False,
+    ) -> None:
+        if has_pending_attachments:
+            should_open = messagebox.askyesno(
+                title,
+                f"{message}\n\n是否立即打开「待补附件管理」查看上下文或一键忽略/补齐？",
+                icon="warning" if is_warning else "info",
+                parent=self,
+            )
+            if should_open:
+                self.open_attachment_triage(initial_chat_dir=initial_chat_dir)
+            return
+        if is_warning:
+            messagebox.showwarning(title, message, parent=self)
+        else:
+            messagebox.showinfo(title, message, parent=self)
 
     def _install_exception_logging(self):
         orig_tk_handler = self.report_callback_exception
@@ -2723,14 +2846,16 @@ class App(tk.Tk):
                             output_dir=str(payload.get("output_dir") or ""),
                             error=str(cleanup_error or "") if not cleanup_ok else "",
                         )
-                        show_result(
+                        self._show_export_complete_prompt(
                             APP_TITLE,
                             f"{empty_msg}\n\n"
                             f"会话：{payload['chat_name']}\n"
                             f"导出范围：{payload.get('scope_label') or '全部记录'}"
                             f"{mm_note}"
                             f"{cleanup_note}",
-                            parent=self,
+                            has_pending_attachments=int(mm_summary.get("total_count") or 0) > 0,
+                            initial_chat_dir=payload.get("output_dir"),
+                            is_warning=not cleanup_ok,
                         )
                         continue
 
@@ -2840,12 +2965,13 @@ class App(tk.Tk):
                         count_line = f"本次增量导出：{payload['message_count']} 条（已保存到独立增量文件夹）"
                     else:
                         count_line = f"消息数：{payload['message_count']}"
+                    mm_summary = payload.get("missing_media_summary") or {}
                     mm_note = _format_missing_media_popup_note(
-                        payload.get("missing_media_summary"),
+                        mm_summary,
                         payload.get("missing_media_report"),
                         payload.get("suspected_gap_dates"),
                     )
-                    show_result(
+                    self._show_export_complete_prompt(
                         APP_TITLE,
                         f"导出完成。\n\n"
                         f"类型：{'群聊' if payload['is_group'] else '私聊'}\n"
@@ -2857,7 +2983,9 @@ class App(tk.Tk):
                         f"{mm_note}"
                         f"{asr_warn_note}"
                         f"{cleanup_note}",
-                        parent=self,
+                        has_pending_attachments=int(mm_summary.get("total_count") or 0) > 0,
+                        initial_chat_dir=payload.get("output_dir"),
+                        is_warning=(not cleanup_ok) or asr_all_failed,
                     )
                 elif kind == "selected_done":
                     dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
@@ -2937,10 +3065,13 @@ class App(tk.Tk):
                         else messagebox.showwarning
                     )
                     missing_chat_lines = []
+                    first_missing_chat_dir = None
                     for item in (payload.get("chats") or []):
                         mm_cnt = int(item.get("missing_media_count") or 0)
                         if mm_cnt <= 0:
                             continue
+                        if first_missing_chat_dir is None:
+                            first_missing_chat_dir = item.get("output_dir")
                         cname = item.get("name") or item.get("username") or "未命名"
                         dates = item.get("missing_media_dates") or []
                         date_str = f"（{ '、'.join(dates[:3]) }{' 等' if len(dates) > 3 else ''}）" if dates else ""
@@ -2953,9 +3084,9 @@ class App(tk.Tk):
                         missing_block = (
                             "\n\n📌 待补下载附件提醒（各会话目录下已生成「待下载附件清单.txt」）：\n"
                             + "\n".join(shown_m)
-                            + "\n在电脑微信中按日期点开加载后，直接再点一次导出（默认自动增量）即可自动补齐。"
+                            + "\n在电脑微信中按日期点开加载后重导，或在「待补附件管理」中查看上下文、一键忽略无需补齐项或手动补齐。"
                         )
-                    show_result(
+                    self._show_export_complete_prompt(
                         APP_TITLE,
                         "多会话导出完成。\n\n"
                         f"已选会话：{payload['selected_total']}\n"
@@ -2967,7 +3098,9 @@ class App(tk.Tk):
                         f"{detail_block}"
                         f"{missing_block}"
                         f"{cleanup_note}",
-                        parent=self,
+                        has_pending_attachments=bool(missing_chat_lines),
+                        initial_chat_dir=first_missing_chat_dir,
+                        is_warning=not (cleanup_ok and payload.get("failed", 0) == 0),
                     )
                 elif kind == "all_done":
                     dur = (time.monotonic() - self._export_started_at) if self._export_started_at else None
