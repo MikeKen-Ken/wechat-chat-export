@@ -32,6 +32,7 @@ from wechatauto import MediaDownloader, WeChatDB
 from PIL import Image, ImageStat
 
 import asr_engine
+import attachment_triage
 from export_range import (
     ExportPlan,
     build_smart_diff_plan,
@@ -51,9 +52,14 @@ from export_range import (
 from llm_formatter import (
     _msg_dedup_key,
     _msg_sort_key,
+    markdown_href as _markdown_href,
+    md_message_content as _md_message_content,
+    media_label as _media_label,
     merge_chat_exports,
     split_text_by_date_chunks,
     write_llm_compact_txt,
+    write_markdown as _llm_write_markdown,
+    write_txt as _llm_write_txt,
 )
 
 APP_VERSION = "1.8.2"
@@ -1408,10 +1414,6 @@ def _relative_media_path(chat_dir: Path, path: Path) -> str:
     return path.resolve().relative_to(chat_dir.resolve()).as_posix()
 
 
-def _markdown_href(rel_path: str) -> str:
-    return quote(rel_path.replace("\\", "/"), safe="/._-~")
-
-
 
 
 def _ensure_cfg_dword(db: WeChatDB):
@@ -1926,15 +1928,6 @@ def _copy_file_from_row(
     }, None
 
 
-def _media_label(media: dict) -> str:
-    return {
-        "image": "图片",
-        "file": "文件",
-        "voice": "语音",
-        "video": "视频",
-    }.get(media.get("kind"), "附件")
-
-
 def _voice_transcript(row: dict) -> str:
     """读取微信本机已存在的语音转文字。
 
@@ -2232,6 +2225,33 @@ def _decode_silk_to_wav(silk_path: Path, wav_path: Path):
     return False, f"SILK→WAV 失败：{err[:300] or '未知错误'}"
 
 
+def _convert_audio_to_wav(src_path: Path, dst_wav: Path) -> tuple[bool, str | None]:
+    """Convert non-WAV manual audio (e.g. MP3/M4A/OGG) to 16kHz mono PCM WAV for ASR."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        return False, f"未找到 ffmpeg 转换器：{exc}"
+    try:
+        result = subprocess.run(
+            [
+                exe, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src_path),
+                "-ar", "16000", "-ac", "1", "-f", "wav", str(dst_wav),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            **_subprocess_no_window(),
+        )
+    except Exception as exc:
+        return False, f"音频转 WAV 失败：{type(exc).__name__}: {exc}"
+    if result.returncode == 0 and dst_wav.is_file() and dst_wav.stat().st_size > 44:
+        return True, None
+    err = result.stderr.decode("utf-8", "ignore").strip()
+    return False, f"音频转 WAV 失败：{err[:300] or '未知错误'}"
+
+
 def _write_voice_from_row(
     db,
     row,
@@ -2416,7 +2436,14 @@ def _build_gpu_asr_batches(uncached_items: list) -> list[list]:
         return 2
 
     scored = sorted(
-        ((_estimate_wav_duration_sec(Path(item[2]["path"])), idx, item) for idx, item in enumerate(uncached_items)),
+        (
+            (
+                _estimate_wav_duration_sec(Path(item[2].get("asr_wav_path") or item[2]["path"])),
+                idx,
+                item,
+            )
+            for idx, item in enumerate(uncached_items)
+        ),
         key=lambda x: (x[0], x[1]),
     )
 
@@ -2771,35 +2798,14 @@ def _write_txt(
     target_name: str,
     scope_note: str | None = None,
 ):
-    with path.open("w", encoding="utf-8-sig", newline="\n") as f:
-        f.write(f"WeChat Chat Export for LLM v{APP_VERSION}\n")
-        f.write(f"会话类型：{'群聊' if is_group else '私聊'}\n")
-        f.write(f"会话名称：{target_name}\n")
-        if scope_note:
-            f.write(f"导出范围：{scope_note}\n")
-        f.write(f"消息总数：{len(parsed)}\n")
-        f.write("=" * 70 + "\n\n")
-        last_date = None
-        for m in parsed:
-            date = m["time"][:10] if len(m["time"]) >= 10 else ""
-            if date and date != last_date:
-                if last_date is not None:
-                    f.write("\n")
-                f.write(f"========== {date} ==========\n\n")
-                last_date = date
-            f.write(f"{m['time']} | {m['sender']}：{m['content'] or '[' + m['type'] + ']'}\n")
-            media = m.get("media")
-            if media and media.get("available") and media.get("path"):
-                f.write(f"    ↳ {_media_label(media)}：{media['path']}\n")
-            transcript = m.get("transcript") or (media or {}).get("transcript")
-            if transcript:
-                source = m.get("transcript_source") or (media or {}).get("transcript_source")
-                label = "转文字（本地识别）" if source == "local_asr" else "转文字"
-                f.write(f"    ↳ {label}：{transcript}\n")
-
-
-def _md_message_content(content: str) -> str:
-    return (content or "").replace("\n", "  \n")
+    _llm_write_txt(
+        parsed,
+        path,
+        is_group,
+        target_name,
+        app_version=APP_VERSION,
+        scope_note=scope_note,
+    )
 
 
 def _write_markdown(
@@ -2809,48 +2815,14 @@ def _write_markdown(
     target_name: str,
     scope_note: str | None = None,
 ):
-    with path.open("w", encoding="utf-8", newline="\n") as f:
-        f.write(f"# {target_name}\n\n")
-        f.write(f"- 导出器：WeChat Chat Export for LLM v{APP_VERSION}\n")
-        f.write(f"- 会话类型：{'群聊' if is_group else '私聊'}\n")
-        if scope_note:
-            f.write(f"- 导出范围：{scope_note}\n")
-        f.write(f"- 消息总数：{len(parsed)}\n\n")
-        last_date = None
-        for m in parsed:
-            date = m["time"][:10] if len(m["time"]) >= 10 else ""
-            time_only = m["time"][11:19] if len(m["time"]) >= 19 else m["time"]
-            if date and date != last_date:
-                f.write(f"\n## {date}\n\n")
-                last_date = date
-            content = _md_message_content(m["content"] or f"[{m['type']}]")
-            f.write(f"**{time_only} | {m['sender']}：** {content}\n\n")
-            media = m.get("media")
-            if media and media.get("available") and media.get("path"):
-                href = _markdown_href(media["path"])
-                kind = media.get("kind")
-                if kind == "image":
-                    if media.get("previewable"):
-                        alt = "图片"
-                        if str(media.get("variant") or "").startswith("thumbnail"):
-                            alt = "图片（缩略图）"
-                        safe_alt = html.escape(alt, quote=True)
-                        f.write(f'<img src="{href}" alt="{safe_alt}" width="640">\n\n')
-                    else:
-                        f.write(f"[打开图片文件]({href})\n\n")
-                elif kind == "file":
-                    label = (media.get("name") or Path(media["path"]).name).replace("[", "\\[").replace("]", "\\]")
-                    f.write(f"[文件：{label}]({href})\n\n")
-                elif kind == "voice":
-                    label = "播放语音（WAV）" if media.get("decoded") else "打开语音文件（SILK）"
-                    f.write(f"[{label}]({href})\n\n")
-                elif kind == "video":
-                    f.write(f"[播放视频]({href})\n\n")
-            transcript = m.get("transcript") or (media or {}).get("transcript")
-            if transcript:
-                source = m.get("transcript_source") or (media or {}).get("transcript_source")
-                label = "语音转文字（本地识别）" if source == "local_asr" else "语音转文字"
-                f.write(f"> {label}：{_md_message_content(transcript)}\n\n")
+    _llm_write_markdown(
+        parsed,
+        path,
+        is_group,
+        target_name,
+        app_version=APP_VERSION,
+        scope_note=scope_note,
+    )
 
 
 def _empty_media_stats() -> dict:
@@ -2902,6 +2874,7 @@ def _cleanup_stale_full_export_artifacts(
     keep_ai_parts: bool,
     enabled_media_kinds: set[str],
     final_messages: list[dict],
+    protected_paths: set[Path] | None = None,
 ) -> int:
     """Remove obsolete delta_*/range_*/full_*/merged/orphan media after a full overwrite succeeds."""
     removed = 0
@@ -2957,6 +2930,12 @@ def _cleanup_stale_full_export_artifacts(
                         referenced.add((chat_dir / Path(rel)).resolve())
                     except OSError:
                         pass
+        if protected_paths:
+            for p in protected_paths:
+                try:
+                    referenced.add(Path(p).resolve())
+                except OSError:
+                    pass
 
         kind_dirs = {
             "image": chat_dir / "media" / "images",
@@ -3181,6 +3160,13 @@ def _export_chat_impl(
         enabled_kinds.add("voice")
     if export_videos:
         enabled_kinds.add("video")
+
+    triage_enabled_for_dir = (plan.target_dir.resolve() == base_chat_dir.resolve())
+    triage_ledger = (
+        attachment_triage.load_triage_ledger(base_chat_dir)
+        if triage_enabled_for_dir
+        else {"version": attachment_triage.LEDGER_VERSION, "records": {}}
+    )
 
     def _build_reminder_bundle(
         messages_list: list[dict],
@@ -3478,6 +3464,7 @@ def _export_chat_impl(
 
         voice_entries: list[tuple[dict, dict]] = []
         pending_decodes: list[tuple[dict, dict]] = []
+        manual_asr_tmpdir: tempfile.TemporaryDirectory | None = None
 
         try:
             if transcribe_voices and voice_rows_exist:
@@ -3537,46 +3524,107 @@ def _export_chat_impl(
 
                 elif export_voices and t == 34:
                     media_stats["voices_requested"] += 1
-                    media, reason, transcript = _write_voice_from_row(
-                        db,
-                        row,
-                        username,
-                        voice_dir,
-                        voice_session=voice_session,
-                        defer_decode=True,
-                    )
+                    manual_voice_media = None
+                    if triage_enabled_for_dir:
+                        triage_rec = triage_ledger["records"].get(attachment_triage.serialize_msg_key(row))
+                        if triage_rec and triage_rec.get("status") == "manual":
+                            manual_path = attachment_triage.resolve_chat_media_path(
+                                base_chat_dir, triage_rec.get("path")
+                            )
+                            if manual_path is not None and manual_path.is_file():
+                                native_tr = msg.get("transcript") or ""
+                                if native_tr:
+                                    media_stats["voice_transcripts"] += 1
+                                    media_stats["voice_transcripts_native"] += 1
+                                ext = manual_path.suffix.lower()
+                                try:
+                                    voice_sha256 = hashlib.sha256(manual_path.read_bytes()).hexdigest()
+                                except OSError:
+                                    voice_sha256 = ""
+                                asr_wav: Path | None = None
+                                if ext == ".wav":
+                                    asr_wav = manual_path
+                                    fmt = "wav"
+                                    decoded = True
+                                    silk_path = None
+                                else:
+                                    fmt = ext.lstrip(".") or "audio"
+                                    decoded = False
+                                    silk_path = str(manual_path) if ext == ".silk" else None
+                                    if transcribe_voices and not native_tr:
+                                        if manual_asr_tmpdir is None:
+                                            manual_asr_tmpdir = tempfile.TemporaryDirectory(
+                                                prefix="wechat-triage-voice-"
+                                            )
+                                        tmp_wav = Path(manual_asr_tmpdir.name) / f"manual_{idx}.wav"
+                                        if ext == ".silk":
+                                            ok_conv, _ = _decode_silk_to_wav(manual_path, tmp_wav)
+                                        else:
+                                            ok_conv, _ = _convert_audio_to_wav(manual_path, tmp_wav)
+                                        if ok_conv:
+                                            asr_wav = tmp_wav
 
-                    if transcript:
-                        msg["transcript"] = transcript
-                        msg["transcript_source"] = "wechat"
-                        media_stats["voice_transcripts"] += 1
-                        media_stats["voice_transcripts_native"] += 1
+                                manual_voice_media = {
+                                    "kind": "voice",
+                                    "path": str(manual_path),
+                                    "silk_path": silk_path,
+                                    "format": fmt,
+                                    "decoded": decoded,
+                                    "transcript": native_tr,
+                                    "voice_sha256": voice_sha256,
+                                    "previewable": False,
+                                    "triage_status": "manual",
+                                    "triage_source": triage_rec.get("source") or "manual_file",
+                                }
+                                if asr_wav is not None:
+                                    manual_voice_media["asr_wav_path"] = str(asr_wav)
+                                msg["media"] = manual_voice_media
+                                media_stats["voices_exported"] += 1
+                                if decoded:
+                                    media_stats["voices_decoded"] += 1
+                                voice_entries.append((msg, manual_voice_media))
 
-                    if media:
-                        media_stats["voices_exported"] += 1
-                        if media.get("decoded"):
-                            media_stats["voices_decoded"] += 1
-                            voice_entries.append((msg, media))
-                        elif media.get("wav_target"):
-                            pending_decodes.append((msg, media))
-                            voice_entries.append((msg, media))
+                    if manual_voice_media is None:
+                        media, reason, transcript = _write_voice_from_row(
+                            db,
+                            row,
+                            username,
+                            voice_dir,
+                            voice_session=voice_session,
+                            defer_decode=True,
+                        )
+
+                        if transcript:
+                            msg["transcript"] = transcript
+                            msg["transcript_source"] = "wechat"
+                            media_stats["voice_transcripts"] += 1
+                            media_stats["voice_transcripts_native"] += 1
+
+                        if media:
+                            media_stats["voices_exported"] += 1
+                            if media.get("decoded"):
+                                media_stats["voices_decoded"] += 1
+                                voice_entries.append((msg, media))
+                            elif media.get("wav_target"):
+                                pending_decodes.append((msg, media))
+                                voice_entries.append((msg, media))
+                            else:
+                                if reason:
+                                    voice_failures[reason] += 1
+                                voice_entries.append((msg, media))
                         else:
-                            if reason:
-                                voice_failures[reason] += 1
-                            voice_entries.append((msg, media))
-                    else:
-                        reason = reason or "未知原因"
-                        voice_failures[reason] += 1
-                        if transcribe_voices and not msg.get("transcript"):
-                            media_stats["voice_transcripts_failed"] += 1
-                            asr_failures["语音文件未成功导出"] += 1
-                        msg["media"] = {
-                            "kind": "voice",
-                            "available": False,
-                            "path": None,
-                            "reason": reason,
-                            "transcript": transcript,
-                        }
+                            reason = reason or "未知原因"
+                            voice_failures[reason] += 1
+                            if transcribe_voices and not msg.get("transcript"):
+                                media_stats["voice_transcripts_failed"] += 1
+                                asr_failures["语音文件未成功导出"] += 1
+                            msg["media"] = {
+                                "kind": "voice",
+                                "available": False,
+                                "path": None,
+                                "reason": reason,
+                                "transcript": transcript,
+                            }
 
                 elif export_videos and (
                     t in {43, 62} or msg.get("finder_feed")
@@ -3668,7 +3716,12 @@ def _export_chat_impl(
             uncached_items: list[tuple[int, dict, dict, str]] = []
             for asr_idx, (msg, media) in enumerate(asr_targets, 1):
                 _check_cancelled(cancel_event)
-                if media.get("decoded") and str(media.get("path") or "").lower().endswith(".wav"):
+                wav_for_asr = media.get("asr_wav_path") or (
+                    media.get("path")
+                    if media.get("decoded") and str(media.get("path") or "").lower().endswith(".wav")
+                    else None
+                )
+                if wav_for_asr:
                     voice_sha = media.get("voice_sha256") or ""
                     cached = None if retranscribe else asr_engine.lookup_asr_cache(
                         asr_cache,
@@ -3763,7 +3816,7 @@ def _export_chat_impl(
                 t_asr_start = time.monotonic()
                 for batch in batches:
                     _check_cancelled(cancel_event)
-                    wav_paths = [Path(item[2]["path"]) for item in batch]
+                    wav_paths = [Path(item[2].get("asr_wav_path") or item[2]["path"]) for item in batch]
                     if getattr(asr_recognizer, "supports_cancel", False):
                         batch_res = asr_recognizer.transcribe_batch(wav_paths, cancel_event=cancel_event)
                     else:
@@ -3797,7 +3850,7 @@ def _export_chat_impl(
                     _check_cancelled(cancel_event)
                     asr_text, asr_reason = _transcribe_wav_local(
                         asr_recognizer,
-                        Path(media["path"]),
+                        Path(media.get("asr_wav_path") or media["path"]),
                     )
                     _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
                     done_total = media_stats["voice_transcripts_cached"] + step_i
@@ -3810,8 +3863,14 @@ def _export_chat_impl(
 
             for msg, media in voice_entries:
                 media.pop("wav_target", None)
+                media.pop("asr_wav_path", None)
                 msg["media"] = _relativize_media(chat_dir, media)
         finally:
+            if manual_asr_tmpdir is not None:
+                try:
+                    manual_asr_tmpdir.cleanup()
+                except OSError:
+                    pass
             if transcribe_voices and asr_cache_dirty and asr_cache_path:
                 _save_asr_cache(asr_cache_path, asr_cache)
             if own_asr_recognizer and hasattr(asr_recognizer, "close"):
@@ -3906,6 +3965,18 @@ def _export_chat_impl(
             final_type_counts = recomputed_types
             final_sender_counts = dict(recomputed_senders)
             merged_from_existing = True
+
+    protected_media_paths: set[Path] = set()
+    if triage_enabled_for_dir:
+        triage_replay = attachment_triage.replay_triage_ledger(
+            final_messages,
+            triage_ledger,
+            chat_dir=chat_dir,
+        )
+        final_messages = triage_replay.messages
+        protected_media_paths = triage_replay.protected_paths
+        if triage_replay.ledger_changed:
+            attachment_triage.save_triage_ledger(chat_dir, triage_replay.ledger)
 
     scope_note = plan.scope_label if plan.mode == "range" else None
 
@@ -4008,6 +4079,7 @@ def _export_chat_impl(
                 "export_mode": "full" if merged_from_existing else plan.mode,
                 "scope_label": "全部记录（含增量更新）" if merged_from_existing else plan.scope_label,
                 "last_export_mode": plan.mode,
+                "split_chars": int(split_chars),
                 "date_range": date_range_meta,
                 "total_chat_messages": plan.total_rows,
                 "message_count": len(final_messages),
@@ -4038,6 +4110,7 @@ def _export_chat_impl(
             keep_ai_parts=bool(chunk_files),
             enabled_media_kinds=enabled_kinds,
             final_messages=final_messages,
+            protected_paths=protected_media_paths,
         )
         if cleaned_items:
             log(f"已清理旧导出残留：{cleaned_items} 项（仅保留本次最新全量结果）。")

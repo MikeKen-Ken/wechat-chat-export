@@ -3,15 +3,127 @@
 from __future__ import annotations
 
 from datetime import datetime
+import html
 import json
 import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import quote
 
 from export_range import _safe_int, msg_dedup_key as _msg_dedup_key
 
 _DATE_BANNER_RE = re.compile(r"^========== (\d{4}-\d{2}-\d{2}) ==========", re.M)
+
+
+def media_label(media: dict) -> str:
+    return {
+        "image": "图片",
+        "file": "文件",
+        "voice": "语音",
+        "video": "视频",
+    }.get(media.get("kind"), "附件")
+
+
+def markdown_href(rel_path: str) -> str:
+    return quote(rel_path.replace("\\", "/"), safe="/._-~")
+
+
+def md_message_content(content: str) -> str:
+    return (content or "").replace("\n", "  \n")
+
+
+def write_txt(
+    parsed: list[dict],
+    path: Path,
+    is_group: bool,
+    target_name: str,
+    app_version: str = "",
+    scope_note: str | None = None,
+) -> Path:
+    """Write human- and LLM-readable chat transcript TXT."""
+    path = Path(path)
+    with path.open("w", encoding="utf-8-sig", newline="\n") as f:
+        f.write(f"WeChat Chat Export for LLM{' v' + app_version if app_version else ''}\n")
+        f.write(f"会话类型：{'群聊' if is_group else '私聊'}\n")
+        f.write(f"会话名称：{target_name}\n")
+        if scope_note:
+            f.write(f"导出范围：{scope_note}\n")
+        f.write(f"消息总数：{len(parsed)}\n")
+        f.write("=" * 70 + "\n\n")
+        last_date = None
+        for m in parsed:
+            date = m["time"][:10] if len(m["time"]) >= 10 else ""
+            if date and date != last_date:
+                if last_date is not None:
+                    f.write("\n")
+                f.write(f"========== {date} ==========\n\n")
+                last_date = date
+            f.write(f"{m['time']} | {m['sender']}：{m['content'] or '[' + m['type'] + ']'}\n")
+            media = m.get("media")
+            if media and media.get("available") and media.get("path"):
+                f.write(f"    ↳ {media_label(media)}：{media['path']}\n")
+            transcript = m.get("transcript") or (media or {}).get("transcript")
+            if transcript:
+                source = m.get("transcript_source") or (media or {}).get("transcript_source")
+                label = "转文字（本地识别）" if source == "local_asr" else "转文字"
+                f.write(f"    ↳ {label}：{transcript}\n")
+    return path
+
+
+def write_markdown(
+    parsed: list[dict],
+    path: Path,
+    is_group: bool,
+    target_name: str,
+    app_version: str = "",
+    scope_note: str | None = None,
+) -> Path:
+    """Write Markdown chat export with inline image previews and relative media links."""
+    path = Path(path)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(f"# {target_name}\n\n")
+        f.write(f"- 导出器：WeChat Chat Export for LLM{' v' + app_version if app_version else ''}\n")
+        f.write(f"- 会话类型：{'群聊' if is_group else '私聊'}\n")
+        if scope_note:
+            f.write(f"- 导出范围：{scope_note}\n")
+        f.write(f"- 消息总数：{len(parsed)}\n\n")
+        last_date = None
+        for m in parsed:
+            date = m["time"][:10] if len(m["time"]) >= 10 else ""
+            time_only = m["time"][11:19] if len(m["time"]) >= 19 else m["time"]
+            if date and date != last_date:
+                f.write(f"\n## {date}\n\n")
+                last_date = date
+            content = md_message_content(m["content"] or f"[{m['type']}]")
+            f.write(f"**{time_only} | {m['sender']}：** {content}\n\n")
+            media = m.get("media")
+            if media and media.get("available") and media.get("path"):
+                href = markdown_href(media["path"])
+                kind = media.get("kind")
+                if kind == "image":
+                    if media.get("previewable"):
+                        alt = "图片"
+                        if str(media.get("variant") or "").startswith("thumbnail"):
+                            alt = "图片（缩略图）"
+                        safe_alt = html.escape(alt, quote=True)
+                        f.write(f'<img src="{href}" alt="{safe_alt}" width="640">\n\n')
+                    else:
+                        f.write(f"[打开图片文件]({href})\n\n")
+                elif kind == "file":
+                    label = (media.get("name") or Path(media["path"]).name).replace("[", "\\[").replace("]", "\\]")
+                    f.write(f"[文件：{label}]({href})\n\n")
+                elif kind == "voice":
+                    label = "播放语音（WAV）" if media.get("decoded") else "打开语音文件（SILK）"
+                    f.write(f"[{label}]({href})\n\n")
+                elif kind == "video":
+                    f.write(f"[播放视频]({href})\n\n")
+            transcript = m.get("transcript") or (media or {}).get("transcript")
+            if transcript:
+                source = m.get("transcript_source") or (media or {}).get("transcript_source")
+                label = "语音转文字（本地识别）" if source == "local_asr" else "语音转文字"
+                f.write(f"> {label}：{md_message_content(transcript)}\n\n")
+    return path
 
 
 def _parse_msg_timestamp(time_text: str) -> int | None:
