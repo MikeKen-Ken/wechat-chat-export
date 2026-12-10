@@ -390,6 +390,8 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
         return False
     lt = _low_type(row.get("local_type"))
     old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+    if (old_media or {}).get("triage_status") == "ignored":
+        return False
     media_failed = isinstance(old_media, dict) and old_media.get("available") is False
 
     if lt == 3:
@@ -407,16 +409,17 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
             and (old_media or {}).get("source") != "finder_feed"
         )
     if lt == 34:
+        if opts.get("transcribe") and opts.get("retranscribe"):
+            return True
+        old_tr = str(
+            old_msg.get("transcript") or (old_media or {}).get("transcript") or ""
+        ).strip()
+        if old_tr:
+            return False
         if opts.get("voices") and media_failed:
             return True
-        if opts.get("transcribe"):
-            if opts.get("retranscribe"):
-                return True
-            old_tr = str(
-                old_msg.get("transcript") or (old_media or {}).get("transcript") or ""
-            ).strip()
-            if not old_tr and isinstance(old_media, dict):
-                return True
+        if opts.get("transcribe") and isinstance(old_media, dict):
+            return True
     return False
 
 
@@ -804,7 +807,13 @@ def summarize_missing_media(
             continue
         if media.get("source") == "finder_feed":
             continue
+        if media.get("triage_status") == "ignored":
+            continue
         kind = str(media.get("kind") or "").strip()
+        if kind == "voice":
+            transcript = str(msg.get("transcript") or media.get("transcript") or "").strip()
+            if transcript:
+                continue
         if enabled_kinds is not None and kind not in enabled_kinds:
             continue
 
