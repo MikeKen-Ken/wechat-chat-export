@@ -297,6 +297,27 @@ class AttachmentTriageDialog(tk.Toplevel):
         )
         self.restore_pending_btn.pack(side="left")
 
+        self.copy_search_cue_btn = ttk.Button(
+            self.locate_actions_frame,
+            text="复制微信搜索词",
+            command=self.copy_search_cue,
+        )
+        self.copy_search_cue_btn.pack(side="left", padx=(0, 4))
+
+        self.copy_filename_btn = ttk.Button(
+            self.locate_actions_frame,
+            text="复制文件名",
+            command=self.copy_filename,
+        )
+        self.copy_filename_btn.pack(side="left", padx=(0, 4))
+
+        self.open_preview_btn = ttk.Button(
+            self.locate_actions_frame,
+            text="打开聊天预览定位",
+            command=self.open_selected_preview,
+        )
+        self.open_preview_btn.pack(side="left")
+
         status_row = ttk.Frame(footer)
         status_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         status_row.grid_columnconfigure(0, weight=1)
@@ -563,6 +584,7 @@ class AttachmentTriageDialog(tk.Toplevel):
         if entry is None:
             self.context_text.insert("end", "（未选中任何附件条目）", "ctx_boundary")
             self.context_text.configure(state="disabled")
+            self._update_locate_buttons_state(None)
             return
 
         before = entry.get("before_context") or []
@@ -584,8 +606,72 @@ class AttachmentTriageDialog(tk.Toplevel):
             self.context_text.insert("end", f"{item['display']}\n")
         if not after:
             self.context_text.insert("end", "── 已到会话最后一条消息 ──\n", "ctx_boundary")
+        locate_hint = str(entry.get("locate_hint") or "").strip()
+        if locate_hint:
+            self.context_text.insert("end", f"── 定位线索：{locate_hint} ──\n", "ctx_boundary")
 
         self.context_text.configure(state="disabled")
+        self._update_locate_buttons_state(entry)
+
+    def _update_locate_buttons_state(self, entry: dict | None) -> None:
+        has_entry = entry is not None
+        has_filename = bool(entry and str(entry.get("filename_cue") or "").strip())
+        if hasattr(self, "copy_search_cue_btn"):
+            self.copy_search_cue_btn.configure(state="normal" if has_entry else "disabled")
+        if hasattr(self, "copy_filename_btn"):
+            self.copy_filename_btn.configure(state="normal" if has_filename else "disabled")
+        if hasattr(self, "open_preview_btn"):
+            self.open_preview_btn.configure(state="normal" if has_entry else "disabled")
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+
+    def copy_search_cue(self) -> bool:
+        """Copy the generated WeChat search cue for the selected entry to clipboard."""
+        entry = self.selected_entry()
+        cue = str(entry.get("search_cue") or "").strip() if entry else ""
+        if not entry or not cue:
+            self.status_var.set("当前未选中条目，无可复制的微信搜索词。")
+            return False
+        self._copy_to_clipboard(cue)
+        if entry.get("cue_source") == "fallback_date_sender":
+            self.status_var.set(f"已复制日期与发送者定位提示「{cue}」，可在微信中按日期翻找。")
+        else:
+            self.status_var.set(f"已复制微信搜索词「{cue}」，切到电脑微信 Ctrl+F 粘贴即可定位。")
+        return True
+
+    def copy_filename(self) -> bool:
+        """Copy the attachment filename cue for the selected file entry to clipboard."""
+        entry = self.selected_entry()
+        fname = str(entry.get("filename_cue") or "").strip() if entry else ""
+        if not entry or not fname:
+            self.status_var.set("当前选中条目不是文件或没有可复制的文件名。")
+            return False
+        self._copy_to_clipboard(fname)
+        self.status_var.set(f"已复制文件名「{fname}」，切到电脑微信 Ctrl+F 粘贴即可定位。")
+        return True
+
+    def open_selected_preview(self):
+        """Open ChatPreview and jump/highlight the currently selected entry's message."""
+        entry = self.selected_entry()
+        if not entry or not self.current_chat:
+            self.status_var.set("请先选中一条附件记录以打开聊天预览。")
+            return None
+        json_path = Path(self.current_chat["chat_dir"]) / "chat_full_parsed.json"
+        kwargs = {
+            "target_msg_key": entry.get("dedup_key"),
+            "target_msg_index": entry.get("msg_index"),
+        }
+        if self._on_open_preview is not None:
+            result = self._on_open_preview(json_path, **kwargs)
+        else:
+            import preview
+
+            result = preview.open_chat_preview(self, json_path, **kwargs)
+        self.status_var.set(f"已打开聊天预览并定位到 {entry.get('time') or ''}。")
+        return result
 
     def get_context_text(self) -> str:
         return self.context_text.get("1.0", "end-1c")
