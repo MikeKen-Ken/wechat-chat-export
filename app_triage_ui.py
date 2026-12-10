@@ -2,9 +2,10 @@
 """Dedicated Attachment Triage dialog for cross-chat review, filtering, and batch actions."""
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import attachment_triage
 import ui_theme
@@ -20,6 +21,7 @@ KIND_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
 
 STATUS_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("pending", "待处理"),
+    ("duplicate", "疑似重复"),
     ("ignored", "已忽略"),
     ("resolved", "已处理"),
     ("all", "全部"),
@@ -55,11 +57,75 @@ def _matches_status_filter(entry: dict, status_key: str) -> bool:
         return True
     if status_key == "pending":
         return st == "pending"
+    if status_key == "duplicate":
+        return st == "pending" and bool(entry.get("is_suspected_duplicate"))
     if status_key == "ignored":
         return st == "ignored"
     if status_key == "resolved":
         return st in {"manual", "reused"}
     return st == status_key
+
+
+def _filetypes_for_kind(kind: str) -> list[tuple[str, str]]:
+    if kind == "image":
+        return [("图片文件", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"), ("所有文件", "*.*")]
+    if kind == "voice":
+        return [("音频文件", "*.wav *.mp3 *.m4a *.ogg *.silk *.aac *.flac"), ("所有文件", "*.*")]
+    if kind == "video":
+        return [("视频文件", "*.mp4 *.mov *.mkv *.avi *.webm"), ("所有文件", "*.*")]
+    return [("所有文件", "*.*")]
+
+
+def _default_clipboard_image_getter():
+    from PIL import ImageGrab
+
+    return ImageGrab.grabclipboard()
+
+
+def _normalize_clipboard_image_payload(raw):
+    """Normalize PIL Image, raw bytes, or Explorer image file-drop list; return None if unavailable."""
+    if raw is None:
+        return None
+    if hasattr(raw, "save") and hasattr(raw, "size"):
+        return raw
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+        if not data:
+            return None
+        is_std = (
+            data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith(b"\xff\xd8\xff")
+            or data.startswith((b"GIF87a", b"GIF89a"))
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+        if is_std:
+            return data
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as im:
+                im.verify()
+            return data
+        except Exception:
+            return None
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            p = Path(str(item))
+            if p.is_file() and p.suffix.lower() in (attachment_triage.PREVIEWABLE_IMAGE_EXTS | {".tif", ".tiff", ".ico"}):
+                try:
+                    return p.read_bytes()
+                except OSError:
+                    return None
+        return None
+    if isinstance(raw, (str, Path)):
+        p = Path(str(raw))
+        if p.is_file() and p.suffix.lower() in (attachment_triage.PREVIEWABLE_IMAGE_EXTS | {".tif", ".tiff", ".ico"}):
+            try:
+                return p.read_bytes()
+            except OSError:
+                return None
+    return None
 
 
 class AttachmentTriageDialog(tk.Toplevel):
@@ -74,6 +140,8 @@ class AttachmentTriageDialog(tk.Toplevel):
         on_changed=None,
         on_open_preview=None,
         on_open_path=None,
+        file_picker=None,
+        clipboard_image_getter=None,
         modal: bool = True,
     ):
         super().__init__(parent)
@@ -87,6 +155,8 @@ class AttachmentTriageDialog(tk.Toplevel):
         self._on_changed = on_changed
         self._on_open_preview = on_open_preview
         self._on_open_path = on_open_path
+        self._file_picker = file_picker
+        self._clipboard_image_getter = clipboard_image_getter
 
         self.chats: list[dict] = []
         self.current_chat: dict | None = None
@@ -111,6 +181,9 @@ class AttachmentTriageDialog(tk.Toplevel):
         self._build_list_panel()
         self._build_context_panel()
         self._build_actions_bar()
+
+        self.bind("<Control-v>", self._on_ctrl_v)
+        self.bind("<Control-V>", self._on_ctrl_v)
 
         self._reload_chats(target_chat_dir=self._initial_chat_dir)
         place_child_window(
@@ -297,6 +370,34 @@ class AttachmentTriageDialog(tk.Toplevel):
         )
         self.restore_pending_btn.pack(side="left")
 
+        self.reuse_file_btn = ttk.Button(
+            self.backfill_actions_frame,
+            text="复用已导出文件",
+            command=self.reuse_selected_duplicate,
+        )
+        self.reuse_file_btn.grid(row=0, column=0, padx=(0, 6), pady=(0, 4), sticky="ew")
+
+        self.manual_file_btn = ttk.Button(
+            self.backfill_actions_frame,
+            text="选择本地文件补齐",
+            command=self.backfill_selected_file,
+        )
+        self.manual_file_btn.grid(row=0, column=1, padx=(0, 0), pady=(0, 4), sticky="ew")
+
+        self.paste_clipboard_btn = ttk.Button(
+            self.backfill_actions_frame,
+            text="粘贴剪贴板图片补齐 (Ctrl+V)",
+            command=self.paste_clipboard_image,
+        )
+        self.paste_clipboard_btn.grid(row=1, column=0, padx=(0, 6), sticky="ew")
+
+        self.undo_backfill_btn = ttk.Button(
+            self.backfill_actions_frame,
+            text="撤销补齐/复用",
+            command=self.undo_selected_backfill,
+        )
+        self.undo_backfill_btn.grid(row=1, column=1, padx=(0, 0), sticky="ew")
+
         status_row = ttk.Frame(footer)
         status_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         status_row.grid_columnconfigure(0, weight=1)
@@ -452,13 +553,18 @@ class AttachmentTriageDialog(tk.Toplevel):
             key = entry["key"]
             mark = "√" if key in self._checked else ""
             st = entry.get("triage_status") or "pending"
-            st_lbl = STATUS_DISPLAY_LABELS.get(st, st)
+            is_dup = st == "pending" and bool(entry.get("is_suspected_duplicate"))
+            st_lbl = "疑似重复" if is_dup else STATUS_DISPLAY_LABELS.get(st, st)
             filename = entry.get("filename") or f"[{entry.get('kind_label') or '附件'}]"
-            reason = (
-                entry.get("triage_reason")
-                if st == "ignored"
-                else (entry.get("triage_source") if st in {"manual", "reused"} else entry.get("reason"))
-            ) or ""
+            if st == "ignored":
+                reason = entry.get("triage_reason") or ""
+            elif st in {"manual", "reused"}:
+                reason = entry.get("triage_source") or ""
+            elif is_dup and entry.get("duplicate_candidates"):
+                top_cand = entry["duplicate_candidates"][0]
+                reason = f"疑似重复：{top_cand['filename']}（{top_cand['time']}）"
+            else:
+                reason = entry.get("reason") or ""
             self.tree.insert(
                 "",
                 "end",
@@ -509,6 +615,7 @@ class AttachmentTriageDialog(tk.Toplevel):
             vals[0] = "√" if key in self._checked else ""
             self.tree.item(key, values=vals)
         self._update_status_summary()
+        self._update_action_states()
 
     def _on_tree_click(self, event) -> None:
         row_id = self.tree.identify_row(event.y)
@@ -557,12 +664,30 @@ class AttachmentTriageDialog(tk.Toplevel):
     def _on_tree_select(self, _event=None) -> None:
         self._render_context_for_entry(self.selected_entry())
 
+    def _update_action_states(self) -> None:
+        entry = self.selected_entry()
+        targets = self._target_entries_for_action()
+        can_reuse = bool(
+            entry
+            and (entry.get("triage_status") or "pending") == "pending"
+            and entry.get("duplicate_candidates")
+        )
+        can_manual = entry is not None
+        can_paste = bool(entry and entry.get("kind") == "image")
+        can_undo = any(e.get("triage_status") in {"manual", "reused"} for e in targets)
+
+        self.reuse_file_btn.configure(state="normal" if can_reuse else "disabled")
+        self.manual_file_btn.configure(state="normal" if can_manual else "disabled")
+        self.paste_clipboard_btn.configure(state="normal" if can_paste else "disabled")
+        self.undo_backfill_btn.configure(state="normal" if can_undo else "disabled")
+
     def _render_context_for_entry(self, entry: dict | None) -> None:
         self.context_text.configure(state="normal")
         self.context_text.delete("1.0", "end")
         if entry is None:
             self.context_text.insert("end", "（未选中任何附件条目）", "ctx_boundary")
             self.context_text.configure(state="disabled")
+            self._update_action_states()
             return
 
         before = entry.get("before_context") or []
@@ -575,7 +700,8 @@ class AttachmentTriageDialog(tk.Toplevel):
             self.context_text.insert("end", f"{item['display']}\n")
 
         fname = f" {entry['filename']}" if entry.get("filename") else ""
-        st_lbl = STATUS_DISPLAY_LABELS.get(entry.get("triage_status") or "pending", "")
+        st = entry.get("triage_status") or "pending"
+        st_lbl = "疑似重复" if (st == "pending" and entry.get("is_suspected_duplicate")) else STATUS_DISPLAY_LABELS.get(st, "")
         cur_line = f"▶ [{entry['time']}] {entry['sender']}：[{entry['kind_label']}{fname}]（{st_lbl}｜{entry.get('reason') or ''}）\n"
         self.context_text.insert("end", cur_line, "ctx_current")
 
@@ -585,7 +711,19 @@ class AttachmentTriageDialog(tk.Toplevel):
         if not after:
             self.context_text.insert("end", "── 已到会话最后一条消息 ──\n", "ctx_boundary")
 
+        dup_cands = entry.get("duplicate_candidates") or []
+        if dup_cands:
+            self.context_text.insert("end", "── 同会话疑似重复候选（点击「复用已导出文件」可一键绑定） ──\n", "ctx_boundary")
+            for idx_c, cand in enumerate(dup_cands, 1):
+                tag_note = "（最近）" if idx_c == 1 else ""
+                self.context_text.insert(
+                    "end",
+                    f"  {idx_c}. [{cand.get('time') or ''}] {cand.get('sender') or '未知'}：{cand.get('filename') or ''}（{cand.get('rel_path') or ''}）{tag_note}\n",
+                    "ctx_meta",
+                )
+
         self.context_text.configure(state="disabled")
+        self._update_action_states()
 
     def get_context_text(self) -> str:
         return self.context_text.get("1.0", "end-1c")
@@ -673,11 +811,150 @@ class AttachmentTriageDialog(tk.Toplevel):
             lambda chat_dir, username: attachment_triage.restore_messages_pending(
                 chat_dir,
                 msgs,
+                delete_managed_manual_files=True,
                 sync_artifacts=True,
                 out_root=self.out_root,
                 username=username,
             ),
             success_msg=f"已将 {len(targets)} 项恢复为待补附件，已同步导出产物。",
+        )
+
+    def _invoke_file_picker(self, entry: dict) -> str:
+        if self._file_picker is not None:
+            try:
+                sig = inspect.signature(self._file_picker)
+                params = sig.parameters.values()
+                accepts_arg = any(
+                    p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                    for p in params
+                )
+            except (TypeError, ValueError):
+                accepts_arg = False
+            picked = self._file_picker(entry) if accepts_arg else self._file_picker()
+            return str(picked or "").strip()
+        picked = filedialog.askopenfilename(
+            parent=self,
+            title=f"选择用于补齐的本地{entry.get('kind_label') or '文件'}",
+            filetypes=_filetypes_for_kind(entry.get("kind") or "file"),
+        )
+        return str(picked or "").strip()
+
+    def _invoke_clipboard_image_getter(self):
+        getter = self._clipboard_image_getter or _default_clipboard_image_getter
+        try:
+            raw = getter()
+        except Exception:
+            return None
+        return _normalize_clipboard_image_payload(raw)
+
+    def reuse_selected_duplicate(self) -> None:
+        """Bind the selected suspected-duplicate item to the most recent exported file in the same chat."""
+        entry = self.selected_entry()
+        if entry is None:
+            self.status_var.set("请先选中一条疑似重复的待补附件。")
+            return
+        cands = entry.get("duplicate_candidates") or []
+        if not cands:
+            self.status_var.set("当前条目没有可复用的同会话同名已导出文件。")
+            return
+        chosen = cands[0]
+        msg_or_key = entry.get("msg") or entry["dedup_key"]
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.reuse_chat_file(
+                chat_dir,
+                msg_or_key,
+                chosen["rel_path"],
+                filename=chosen.get("filename") or entry.get("filename") or "",
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg=f"已复用同会话已导出文件：{chosen.get('filename') or chosen['rel_path']}，已同步导出产物。",
+        )
+
+    def backfill_selected_file(self) -> None:
+        """Pick a local file and copy it into managed triage storage for the selected entry."""
+        entry = self.selected_entry()
+        if entry is None:
+            self.status_var.set("请先选中一条要补齐的附件条目。")
+            return
+        chosen_path = self._invoke_file_picker(entry)
+        if not chosen_path:
+            return
+        msg_or_key = entry.get("msg") or entry["dedup_key"]
+        kind = entry.get("kind") or "file"
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.apply_manual_file(
+                chat_dir,
+                msg_or_key,
+                chosen_path,
+                kind=kind,
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg=f"已用本地文件「{Path(chosen_path).name}」补齐，已同步导出产物。",
+        )
+
+    def paste_clipboard_image(self) -> None:
+        """Paste an image from clipboard as PNG and bind it to the selected image entry."""
+        entry = self.selected_entry()
+        if entry is None:
+            self.status_var.set("请先选中一条图片待补条目。")
+            return
+        if entry.get("kind") != "image":
+            self.status_var.set("仅图片类附件支持粘贴剪贴板图片补齐，请改用「选择本地文件补齐」。")
+            return
+        payload = self._invoke_clipboard_image_getter()
+        if payload is None:
+            self.status_var.set("剪贴板中没有可用图片（请先截图或复制图片后再试）。")
+            return
+        msg_or_key = entry.get("msg") or entry["dedup_key"]
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.apply_manual_image_bytes(
+                chat_dir,
+                msg_or_key,
+                payload,
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg="已从剪贴板粘贴图片补齐，已同步导出产物。",
+        )
+
+    def _on_ctrl_v(self, event=None):
+        target_w = getattr(event, "widget", None)
+        if target_w is None:
+            try:
+                target_w = self.focus_get()
+            except Exception:
+                target_w = None
+        if isinstance(target_w, (tk.Entry, ttk.Entry)):
+            return None
+        self.paste_clipboard_image()
+        return "break"
+
+    def undo_selected_backfill(self) -> None:
+        """Undo manual backfill or duplicate reuse for checked/selected items."""
+        targets = [
+            e
+            for e in self._target_entries_for_action()
+            if e.get("triage_status") in {"manual", "reused"}
+        ]
+        if not targets:
+            self.status_var.set("请先勾选或选中已手动补齐或已复用的条目以撤销。")
+            return
+        msgs = [e.get("msg") or e["dedup_key"] for e in targets]
+        self._commit_chat_mutation(
+            lambda chat_dir, username: attachment_triage.restore_messages_pending(
+                chat_dir,
+                msgs,
+                delete_managed_manual_files=True,
+                sync_artifacts=True,
+                out_root=self.out_root,
+                username=username,
+            ),
+            success_msg=f"已撤销 {len(targets)} 项的补齐/复用并恢复为待补，已同步导出产物。",
         )
 
 
@@ -689,6 +966,8 @@ def open_triage_dialog(
     *,
     on_open_preview=None,
     on_open_path=None,
+    file_picker=None,
+    clipboard_image_getter=None,
     modal: bool = True,
 ) -> AttachmentTriageDialog:
     """Create and display the AttachmentTriageDialog."""
@@ -699,5 +978,7 @@ def open_triage_dialog(
         on_changed=on_changed,
         on_open_preview=on_open_preview,
         on_open_path=on_open_path,
+        file_picker=file_picker,
+        clipboard_image_getter=clipboard_image_getter,
         modal=modal,
     )
