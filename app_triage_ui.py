@@ -90,37 +90,12 @@ def _normalize_clipboard_image_payload(raw):
         return raw
     if isinstance(raw, (bytes, bytearray, memoryview)):
         data = bytes(raw)
-        if not data:
-            return None
-        is_std = (
-            data.startswith(b"\x89PNG\r\n\x1a\n")
-            or data.startswith(b"\xff\xd8\xff")
-            or data.startswith((b"GIF87a", b"GIF89a"))
-            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
-        )
-        if is_std:
-            return data
-        try:
-            import io
-            from PIL import Image
-
-            with Image.open(io.BytesIO(data)) as im:
-                im.verify()
-            return data
-        except Exception:
-            return None
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            p = Path(str(item))
-            if p.is_file() and p.suffix.lower() in (attachment_triage.PREVIEWABLE_IMAGE_EXTS | {".tif", ".tiff", ".ico"}):
-                try:
-                    return p.read_bytes()
-                except OSError:
-                    return None
-        return None
-    if isinstance(raw, (str, Path)):
-        p = Path(str(raw))
-        if p.is_file() and p.suffix.lower() in (attachment_triage.PREVIEWABLE_IMAGE_EXTS | {".tif", ".tiff", ".ico"}):
+        return data if attachment_triage.is_valid_image_bytes(data) else None
+    candidates = raw if isinstance(raw, (list, tuple)) else ([raw] if isinstance(raw, (str, Path)) else ())
+    allowed_exts = attachment_triage.PREVIEWABLE_IMAGE_EXTS | {".tif", ".tiff", ".ico"}
+    for item in candidates:
+        p = Path(str(item))
+        if p.is_file() and p.suffix.lower() in allowed_exts:
             try:
                 return p.read_bytes()
             except OSError:
