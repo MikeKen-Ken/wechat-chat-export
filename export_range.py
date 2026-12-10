@@ -799,7 +799,9 @@ def summarize_missing_media(
     grouped: dict[str, list[dict]] = {}
     by_kind_total: Counter[str] = Counter()
 
-    for msg in messages or []:
+    from attachment_triage import extract_wechat_locate_cue
+
+    for idx, msg in enumerate(messages or []):
         if not isinstance(msg, dict):
             continue
         media = msg.get("media")
@@ -830,6 +832,7 @@ def summarize_missing_media(
             elif raw_content:
                 detail = raw_content
 
+        cue = extract_wechat_locate_cue(messages, idx, msg)
         grouped.setdefault(date_str, []).append({
             "date": date_str,
             "time_hhmm": hhmm,
@@ -839,6 +842,10 @@ def summarize_missing_media(
             "kind_label": kind_label,
             "detail": detail,
             "reason": str(media.get("reason") or "未在本地缓存找到"),
+            "locate_cue": cue["locate_hint"],
+            "search_cue": cue["search_cue"],
+            "filename_cue": cue["filename_cue"],
+            "cue_source": cue["cue_source"],
         })
         by_kind_total[kind] += 1
 
@@ -942,6 +949,9 @@ def write_or_cleanup_missing_media_report(
             lines.append(
                 f"  [{t_disp}] {it['sender']} | {it['kind_label']}{detail_part} | {it['reason']}"
             )
+            locate_cue = str(it.get("locate_cue") or "").strip()
+            if locate_cue:
+                lines.append(f"      定位线索：{locate_cue}")
         lines.append("")
 
     report_path.parent.mkdir(parents=True, exist_ok=True)

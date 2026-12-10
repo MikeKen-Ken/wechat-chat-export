@@ -9,14 +9,58 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
+import export_range
 import ui_theme
 from window_utils import place_child_window
+
+
+def _normalize_target_key(target_msg_key) -> tuple | None:
+    if target_msg_key is None:
+        return None
+    if isinstance(target_msg_key, (list, tuple)):
+        return tuple(target_msg_key)
+    if isinstance(target_msg_key, str):
+        raw = target_msg_key.strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            return None
+        if isinstance(parsed, list):
+            return tuple(parsed)
+    return None
+
+
+def _resolve_target_index(messages: list, target_msg_key, target_msg_index) -> int | None:
+    if not messages:
+        return None
+    key_tuple = _normalize_target_key(target_msg_key)
+    idx_int: int | None = None
+    if target_msg_index is not None:
+        try:
+            candidate = int(target_msg_index)
+            if 0 <= candidate < len(messages):
+                idx_int = candidate
+        except (TypeError, ValueError):
+            idx_int = None
+
+    if idx_int is not None and isinstance(messages[idx_int], dict):
+        if key_tuple is None or export_range.msg_dedup_key(messages[idx_int]) == key_tuple:
+            return idx_int
+
+    if key_tuple is not None:
+        for i, msg in enumerate(messages):
+            if isinstance(msg, dict) and export_range.msg_dedup_key(msg) == key_tuple:
+                return i
+
+    return idx_int
 
 
 class ChatPreview(tk.Toplevel):
     PAGE_SIZE = 100
 
-    def __init__(self, parent, json_path):
+    def __init__(self, parent, json_path, *, target_msg_key=None, target_msg_index=None):
         super().__init__(parent)
         self.withdraw()
         self.title("聊天预览")
@@ -30,7 +74,13 @@ class ChatPreview(tk.Toplevel):
 
         self.chat_name = data.get("chat_name") or self.chat_dir.name
         self.messages = data.get("messages") or []
+        self.target_msg_index = _resolve_target_index(
+            self.messages, target_msg_key, target_msg_index
+        )
+        self.target_msg_range: tuple[str, str] | None = None
         self.start_index = max(0, len(self.messages) - self.PAGE_SIZE)
+        if self.target_msg_index is not None:
+            self.start_index = min(self.start_index, max(0, self.target_msg_index - 10))
 
         # Thumbnail cache avoids decoding the same image again when loading older pages.
         self.image_cache = {}
@@ -107,7 +157,12 @@ class ChatPreview(tk.Toplevel):
             min_size=(720, 520),
             modal=False,
         )
-        self.after(80, lambda: self.text.yview_moveto(1.0))
+        if self.target_msg_range is not None:
+            self.update_idletasks()
+            self._scroll_to_target()
+            self.after(80, self._scroll_to_target)
+        else:
+            self.after(80, self._scroll_to_bottom)
 
     def _configure_tags(self):
         self.text.tag_configure(
@@ -138,6 +193,27 @@ class ChatPreview(tk.Toplevel):
             lmargin2=16,
             spacing3=4,
         )
+        self.text.tag_configure(
+            "target_highlight",
+            background=ui_theme.color("warn_bg"),
+            foreground=ui_theme.color("strong"),
+        )
+        self.text.tag_raise("target_highlight")
+
+    def _scroll_to_bottom(self):
+        try:
+            self.text.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+
+    def _scroll_to_target(self):
+        if self.target_msg_range is None:
+            return
+        start_idx, _end_idx = self.target_msg_range
+        try:
+            self.text.see(start_idx)
+        except tk.TclError:
+            pass
 
     def _close(self):
         self.image_cache.clear()
@@ -171,8 +247,10 @@ class ChatPreview(tk.Toplevel):
                 text="已加载全部消息",
             )
 
+        self.target_msg_range = None
         last_date = None
-        for msg in self.messages[self.start_index:]:
+        for offset, msg in enumerate(self.messages[self.start_index:]):
+            abs_idx = self.start_index + offset
             time_text = str(msg.get("time") or "")
             date = time_text[:10] if len(time_text) >= 10 else ""
             if date and date != last_date:
@@ -180,7 +258,11 @@ class ChatPreview(tk.Toplevel):
                     self.text.insert("end", "\n")
                 self.text.insert("end", f"{date}\n", "date")
                 last_date = date
-            self._render_message(msg)
+            msg_start = self.text.index("end-1c")
+            body_end = self._render_message(msg)
+            if self.target_msg_index is not None and abs_idx == self.target_msg_index:
+                self.target_msg_range = (msg_start, body_end)
+                self.text.tag_add("target_highlight", msg_start, body_end)
 
         self._set_editable(False)
 
@@ -237,7 +319,9 @@ class ChatPreview(tk.Toplevel):
                 "transcript",
             )
 
+        body_end = self.text.index("end-1c")
         self._insert_separator()
+        return body_end
 
     def _insert_separator(self):
         # One lightweight 1 px line per message. This keeps the original
@@ -319,9 +403,14 @@ class ChatPreview(tk.Toplevel):
             messagebox.showerror("聊天预览", f"无法打开：\n{exc}", parent=self)
 
 
-def open_chat_preview(parent, json_path):
+def open_chat_preview(parent, json_path, *, target_msg_key=None, target_msg_index=None):
     path = Path(json_path)
     if not path.exists():
         messagebox.showwarning("聊天预览", "没有找到导出的 JSON。", parent=parent)
         return None
-    return ChatPreview(parent, path)
+    return ChatPreview(
+        parent,
+        path,
+        target_msg_key=target_msg_key,
+        target_msg_index=target_msg_index,
+    )

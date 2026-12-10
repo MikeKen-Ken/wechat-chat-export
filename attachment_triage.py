@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import tempfile
+import unicodedata
 import uuid
 
 import export_range
@@ -906,6 +907,152 @@ _KIND_LABELS = {
     "video": "视频",
 }
 
+_GENERIC_FILLER_WORDS = frozenset({
+    "好的", "好滴", "好哒", "好呀", "好啊", "好嘞", "好",
+    "收到", "收到了", "ok", "okay", "yes", "no", "yeah", "yep", "nope", "sure",
+    "thx", "thanks", "thankyou", "thank you",
+    "嗯", "嗯嗯", "嗯哼", "哦", "哦哦", "噢", "呵", "呵呵",
+    "行", "行吧", "行的", "可以", "没问题",
+    "谢谢", "多谢", "感谢", "谢了",
+    "哈哈", "哈哈哈", "哈哈哈哈", "嘿嘿",
+    "1", "6", "666", "在吗", "在不在", "你好", "您好",
+    "早", "早安", "晚安", "拜拜", "再见", "辛苦", "辛苦了",
+    "加油", "明白", "了解", "知道了", "知道",
+})
+
+_NON_TEXT_MSG_TYPES = frozenset({
+    "系统消息", "撤回消息", "图片", "语音", "视频", "视频号",
+    "文件", "表情", "位置", "名片", "转账", "红包", "通话",
+})
+
+_NON_TEXT_TYPE_CODES = frozenset({3, 34, 42, 43, 47, 48, 49, 50, 62, 10000, 10002})
+
+
+def _is_plain_text_message(msg: dict) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    mtype = str(msg.get("type") or "").strip()
+    if mtype == "文本":
+        return True
+    if mtype in _NON_TEXT_MSG_TYPES:
+        return False
+    type_code = msg.get("type_code")
+    if type_code is not None:
+        lt = _low_type(type_code)
+        if lt == 1:
+            return True
+        if lt in _NON_TEXT_TYPE_CODES:
+            return False
+    if isinstance(msg.get("media"), dict):
+        return False
+    return True
+
+
+def _strip_outer_punct_and_symbols(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and unicodedata.category(text[start])[0] in {"P", "S", "Z", "C"}:
+        start += 1
+    while end > start and unicodedata.category(text[end - 1])[0] in {"P", "S", "Z", "C"}:
+        end -= 1
+    return text[start:end].strip()
+
+
+def _extract_clean_text_cue(content: str, *, min_len: int = 8, max_len: int = 18) -> str:
+    for raw_line in str(content or "").splitlines():
+        without_tags = re.sub(r"\[[^\[\]\n]{1,12}\]", " ", raw_line)
+        collapsed = re.sub(r"\s+", " ", without_tags).strip()
+        cleaned = _strip_outer_punct_and_symbols(collapsed)
+        if not cleaned:
+            continue
+        core = "".join(ch for ch in cleaned if unicodedata.category(ch)[0] in {"L", "N"})
+        if len(core) < 2:
+            continue
+        if len(set(core.casefold())) == 1:
+            continue
+        if cleaned.casefold() in _GENERIC_FILLER_WORDS or core.casefold() in _GENERIC_FILLER_WORDS:
+            continue
+        if len(cleaned) <= max_len:
+            return cleaned
+        target = 16 if max_len >= 16 else max_len
+        snippet = cleaned[:target]
+        if target < len(cleaned) and snippet[-1].isascii() and snippet[-1].isalnum() and cleaned[target].isascii() and cleaned[target].isalnum():
+            space_pos = snippet.rfind(" ")
+            if space_pos >= min_len:
+                snippet = snippet[:space_pos]
+        trimmed = _strip_outer_punct_and_symbols(snippet)
+        if len(trimmed) >= min_len:
+            return trimmed
+        return snippet.strip()
+    return ""
+
+
+def extract_wechat_locate_cue(
+    messages: list[dict],
+    idx: int,
+    msg: dict | None = None,
+    *,
+    max_distance: int = 20,
+) -> dict:
+    """Generate a WeChat Ctrl+F locate cue from nearby text, filename, or date+sender fallback."""
+    target_msg = msg
+    if target_msg is None and isinstance(messages, list) and 0 <= idx < len(messages):
+        target_msg = messages[idx]
+    target_msg = target_msg if isinstance(target_msg, dict) else {}
+
+    media = target_msg.get("media") if isinstance(target_msg.get("media"), dict) else {}
+    kind = _infer_media_kind(target_msg)
+    filename_cue = _extract_entry_filename(target_msg, media, kind, None) if kind == "file" else ""
+
+    nearby_cue = ""
+    total = len(messages) if isinstance(messages, list) else 0
+    if total > 0 and 0 <= idx < total:
+        limit = min(max_distance, total)
+        for dist in range(1, limit + 1):
+            for cand_idx in (idx - dist, idx + dist):
+                if 0 <= cand_idx < total:
+                    cand = messages[cand_idx]
+                    if _is_plain_text_message(cand):
+                        cue = _extract_clean_text_cue(cand.get("content") or "")
+                        if cue:
+                            nearby_cue = cue
+                            break
+            if nearby_cue:
+                break
+
+    if nearby_cue:
+        if filename_cue:
+            locate_hint = f"微信搜「{nearby_cue}」（或文件名：{filename_cue}）"
+        else:
+            locate_hint = f"微信搜「{nearby_cue}」"
+        return {
+            "search_cue": nearby_cue,
+            "filename_cue": filename_cue,
+            "cue_source": "nearby_text",
+            "locate_hint": locate_hint,
+        }
+
+    if filename_cue:
+        return {
+            "search_cue": filename_cue,
+            "filename_cue": filename_cue,
+            "cue_source": "filename",
+            "locate_hint": f"微信搜文件名「{filename_cue}」",
+        }
+
+    time_full = str(target_msg.get("time") or "").strip()
+    date_part = _extract_date_str(time_full)
+    time_part = time_full[11:16] if len(time_full) >= 16 else ""
+    sender = str(target_msg.get("sender") or "未知").strip() or "未知"
+    when_str = f"{date_part} {time_part}".strip() if time_part else date_part
+    fallback_cue = f"{date_part} {sender}".strip()
+    return {
+        "search_cue": fallback_cue,
+        "filename_cue": "",
+        "cue_source": "fallback_date_sender",
+        "locate_hint": f"按日期与发送者定位：{when_str} {sender}".strip(),
+    }
+
 
 def _match_chat_username(out_root: Path, chat_dir: Path, chat_name: str) -> str:
     state_path = out_root / export_range.WATERMARK_FILENAME
@@ -1065,6 +1212,7 @@ def _build_triage_entry(
     win = max(0, int(context_window))
     before = [_format_context_item(messages[i], i) for i in range(max(0, idx - win), idx)]
     after = [_format_context_item(messages[i], i) for i in range(idx + 1, min(len(messages), idx + 1 + win))]
+    cue_info = extract_wechat_locate_cue(messages, idx, msg)
     return {
         "key": skey,
         "dedup_key": list(msg_dedup_key(msg)),
@@ -1080,6 +1228,10 @@ def _build_triage_entry(
         "triage_reason": triage_reason,
         "triage_source": triage_source,
         "media_path": _normalize_rel_path(media.get("path")),
+        "search_cue": cue_info["search_cue"],
+        "filename_cue": cue_info["filename_cue"],
+        "cue_source": cue_info["cue_source"],
+        "locate_hint": cue_info["locate_hint"],
         "before_context": before,
         "after_context": after,
         "msg": msg,
