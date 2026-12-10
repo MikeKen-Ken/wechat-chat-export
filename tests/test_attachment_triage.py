@@ -697,6 +697,79 @@ class OfflineTriageSyncTests(unittest.TestCase):
             self.assertNotIn('["srv","5002"]', ledger["records"])
             self.assertIn('["srv","5003"]', ledger["records"])
 
+    def test_replacing_manual_entry_cleans_up_unreferenced_old_managed_file(self):
+        import attachment_triage
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            chat_dir = self._seed_chat_dir(out_root, with_compact=False, with_ai_parts=False)
+
+            doc_a = out_root / "doc_a.txt"
+            doc_b = out_root / "doc_b.txt"
+            doc_a.write_text("v1", encoding="utf-8")
+            doc_b.write_text("v2", encoding="utf-8")
+
+            # 1. Replace manual file -> old triage_manual_* file deleted
+            attachment_triage.apply_manual_file(chat_dir, {"server_id": "5003"}, doc_a, out_root=out_root)
+            rec_a = attachment_triage.load_triage_ledger(chat_dir)["records"]['["srv","5003"]']
+            path_a = chat_dir / rec_a["path"]
+            self.assertTrue(path_a.is_file())
+
+            attachment_triage.apply_manual_file(chat_dir, {"server_id": "5003"}, doc_b, out_root=out_root)
+            rec_b = attachment_triage.load_triage_ledger(chat_dir)["records"]['["srv","5003"]']
+            path_b = chat_dir / rec_b["path"]
+            self.assertTrue(path_b.is_file())
+            self.assertNotEqual(path_a, path_b)
+            self.assertFalse(path_a.exists())
+
+            # 2. Replace manual clipboard image -> old triage_manual_* image deleted
+            attachment_triage.apply_manual_image_bytes(
+                chat_dir, {"server_id": "5002"}, b"\x89PNG\r\n\x1a\nfirst", out_root=out_root
+            )
+            rec_img1 = attachment_triage.load_triage_ledger(chat_dir)["records"]['["srv","5002"]']
+            img_path1 = chat_dir / rec_img1["path"]
+            self.assertTrue(img_path1.is_file())
+
+            attachment_triage.apply_manual_image_bytes(
+                chat_dir, {"server_id": "5002"}, b"\x89PNG\r\n\x1a\nsecond", out_root=out_root
+            )
+            rec_img2 = attachment_triage.load_triage_ledger(chat_dir)["records"]['["srv","5002"]']
+            img_path2 = chat_dir / rec_img2["path"]
+            self.assertTrue(img_path2.is_file())
+            self.assertFalse(img_path1.exists())
+
+            # 3. Shared reference guard: if another record still references img_path2, replacing 5002 keeps img_path2
+            attachment_triage.set_triage_record(
+                chat_dir,
+                {"server_id": "5009"},
+                status="manual",
+                path=rec_img2["path"],
+                kind="image",
+                filename="shared.png",
+            )
+            attachment_triage.apply_manual_image_bytes(
+                chat_dir, {"server_id": "5002"}, b"\x89PNG\r\n\x1a\nthird", out_root=out_root
+            )
+            self.assertTrue(img_path2.is_file())
+
+    def test_shared_image_validation_and_coercion_helpers(self):
+        import io
+        from PIL import Image
+        import attachment_triage
+
+        self.assertFalse(attachment_triage.is_valid_image_bytes(b""))
+        self.assertFalse(attachment_triage.is_valid_image_bytes(b"plain text not an image"))
+        self.assertTrue(attachment_triage.is_valid_image_bytes(b"\x89PNG\r\n\x1a\nfake"))
+        self.assertTrue(attachment_triage.is_valid_image_bytes(b"\xff\xd8\xff\xe0fake"))
+
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(buf, format="BMP")
+        bmp_bytes = buf.getvalue()
+        self.assertTrue(attachment_triage.is_valid_image_bytes(bmp_bytes))
+        coerced, converted = attachment_triage.coerce_image_to_png_bytes(bmp_bytes)
+        self.assertTrue(converted)
+        self.assertTrue(coerced.startswith(b"\x89PNG\r\n\x1a\n"))
+
 
 def _load_core(media_downloader_mock=None):
     wechatauto = ModuleType("wechatauto")
@@ -843,13 +916,14 @@ class ExporterCoreTriageIntegrationTests(unittest.TestCase):
         attachment_triage.ignore_messages(chat_dir, [{"server_id": "8001"}], reason="无用", out_root=self.out)
         attachment_triage.reuse_chat_file(chat_dir, {"server_id": "8003"}, "media/files/200_2_已有.pdf", filename="已有.pdf", out_root=self.out)
 
-        # Incremental run must NOT retry ignored 8001 or voice-with-transcript 8004 or reused 8003.
+        # Incremental run must NOT retry ignored 8001 or voice-with-transcript 8004,
+        # while probing reused 8003 must not trigger a false overwrite when WeChat still lacks it.
         with (
             patch.object(core, "_index_image_files", return_value={}),
             patch.object(core, "_ensure_cfg_dword", return_value=(None, None)),
             patch.object(core, "_write_image_from_row", side_effect=AssertionError("ignored image must not be retried")),
             patch.object(core, "_index_local_files", return_value={"count": 0}),
-            patch.object(core, "_copy_file_from_row", side_effect=AssertionError("reused file must not be retried")),
+            patch.object(core, "_copy_file_from_row", return_value=(None, "缓存未找到")),
             patch.object(core, "_write_voice_from_row", side_effect=AssertionError("transcribed voice must not be retried")),
         ):
             res_inc = core._export_chat_impl(

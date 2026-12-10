@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import os
 import queue
 import sys
@@ -708,6 +709,28 @@ class _ExportHistoryDialog(tk.Toplevel):
             except Exception:
                 pass
 
+    def _invoke_preview(self, jp, **kw):
+        if not kw:
+            return self._on_preview(jp)
+        try:
+            sig = inspect.signature(self._on_preview)
+            params = sig.parameters.values()
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+                return self._on_preview(jp, **kw)
+            accepted = {
+                k: v for k, v in kw.items()
+                if k in sig.parameters
+                and sig.parameters[k].kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            if accepted:
+                return self._on_preview(jp, **accepted)
+        except (ValueError, TypeError):
+            pass
+        return self._on_preview(jp)
+
     def _open_triage(self, *, wait: bool = True):
         rec = self._current()
         out_root = self._out_root
@@ -721,7 +744,7 @@ class _ExportHistoryDialog(tk.Toplevel):
             out_root,
             initial_chat_dir=rec.get("chat_dir") if rec else None,
             on_changed=self._handle_triage_changed,
-            on_open_preview=lambda jp, **_kw: self._on_preview(jp),
+            on_open_preview=self._invoke_preview,
             on_open_path=self._on_open_path,
             modal=wait,
         )
@@ -755,6 +778,36 @@ def _format_missing_media_popup_note(
             "（该会话平时高频活跃但当天 0 条记录；若当天有聊天请先从手机同步到电脑再点导出，默认会自动补录）。"
         )
     return "".join(notes)
+
+
+def _summarize_batch_missing_media(chats: list[dict] | None) -> tuple[str, str | None]:
+    missing_chat_lines = []
+    first_missing_chat_dir = None
+    for item in (chats or []):
+        mm_cnt = int(item.get("missing_media_count") or 0)
+        if mm_cnt <= 0:
+            continue
+        if first_missing_chat_dir is None:
+            candidate = item.get("output_dir")
+            if not candidate and item.get("missing_media_report"):
+                candidate = str(Path(item["missing_media_report"]).parent)
+            if candidate:
+                first_missing_chat_dir = candidate
+        cname = item.get("name") or item.get("username") or "未命名"
+        dates = item.get("missing_media_dates") or []
+        date_str = f"（{'、'.join(dates[:3])}{' 等' if len(dates) > 3 else ''}）" if dates else ""
+        missing_chat_lines.append(f"• {cname}：{mm_cnt} 项未缓存{date_str}")
+    if not missing_chat_lines:
+        return "", None
+    shown_m = missing_chat_lines[:6]
+    if len(missing_chat_lines) > 6:
+        shown_m.append(f"… 共 {len(missing_chat_lines)} 个会话有待补下载附件")
+    missing_block = (
+        "\n\n📌 待补下载附件提醒（各会话目录下已生成「待下载附件清单.txt」）：\n"
+        + "\n".join(shown_m)
+        + "\n在电脑微信中按日期点开加载后重导，或在「待补附件管理」中查看上下文、一键忽略无需补齐项或手动补齐。"
+    )
+    return missing_block, first_missing_chat_dir
 
 
 class App(tk.Tk):
@@ -1776,7 +1829,7 @@ class App(tk.Tk):
         dlg = _ExportHistoryDialog(
             self,
             self._history_records,
-            on_preview=lambda jp: open_chat_preview(self, jp),
+            on_preview=lambda jp, **kw: open_chat_preview(self, jp, **kw),
             on_open_path=self._open_local_path,
             existing_keys=self._selected_identity_keys(),
             out_root=out_root,
@@ -3059,33 +3112,7 @@ class App(tk.Tk):
                         output_dir=str(payload.get("output_dir") or ""),
                         error=str(cleanup_error or "") if not cleanup_ok else "",
                     )
-                    show_result = (
-                        messagebox.showinfo
-                        if (cleanup_ok and payload.get("failed", 0) == 0)
-                        else messagebox.showwarning
-                    )
-                    missing_chat_lines = []
-                    first_missing_chat_dir = None
-                    for item in (payload.get("chats") or []):
-                        mm_cnt = int(item.get("missing_media_count") or 0)
-                        if mm_cnt <= 0:
-                            continue
-                        if first_missing_chat_dir is None:
-                            first_missing_chat_dir = item.get("output_dir")
-                        cname = item.get("name") or item.get("username") or "未命名"
-                        dates = item.get("missing_media_dates") or []
-                        date_str = f"（{ '、'.join(dates[:3]) }{' 等' if len(dates) > 3 else ''}）" if dates else ""
-                        missing_chat_lines.append(f"• {cname}：{mm_cnt} 项未缓存{date_str}")
-                    missing_block = ""
-                    if missing_chat_lines:
-                        shown_m = missing_chat_lines[:6]
-                        if len(missing_chat_lines) > 6:
-                            shown_m.append(f"… 共 {len(missing_chat_lines)} 个会话有待补下载附件")
-                        missing_block = (
-                            "\n\n📌 待补下载附件提醒（各会话目录下已生成「待下载附件清单.txt」）：\n"
-                            + "\n".join(shown_m)
-                            + "\n在电脑微信中按日期点开加载后重导，或在「待补附件管理」中查看上下文、一键忽略无需补齐项或手动补齐。"
-                        )
+                    missing_block, first_missing_chat_dir = _summarize_batch_missing_media(payload.get("chats"))
                     self._show_export_complete_prompt(
                         APP_TITLE,
                         "多会话导出完成。\n\n"
@@ -3098,7 +3125,7 @@ class App(tk.Tk):
                         f"{detail_block}"
                         f"{missing_block}"
                         f"{cleanup_note}",
-                        has_pending_attachments=bool(missing_chat_lines),
+                        has_pending_attachments=bool(missing_block),
                         initial_chat_dir=first_missing_chat_dir,
                         is_warning=not (cleanup_ok and payload.get("failed", 0) == 0),
                     )
@@ -3155,12 +3182,11 @@ class App(tk.Tk):
                         output_dir=str(payload.get("output_dir") or ""),
                         error=str(cleanup_error or "") if not cleanup_ok else "",
                     )
-                    show_result = (
-                        messagebox.showinfo
-                        if (cleanup_ok and failed_n == 0)
-                        else messagebox.showwarning
-                    )
-                    show_result(
+                    missing_block, first_missing_chat_dir = _summarize_batch_missing_media(payload.get("chats"))
+                    has_pending = bool(missing_block) or int(
+                        payload.get("total_missing_media") or payload.get("missing_media_count") or 0
+                    ) > 0
+                    self._show_export_complete_prompt(
                         APP_TITLE,
                         "全部聊天导出完成。\n\n"
                         f"可可靠识别会话：{payload['discovered_total']}\n"
@@ -3171,8 +3197,11 @@ class App(tk.Tk):
                         f"消息总数：{payload['total_messages']}"
                         f"{unresolved_note}\n\n"
                         f"总索引：\n{payload['index_md']}"
+                        f"{missing_block}"
                         f"{cleanup_note}",
-                        parent=self,
+                        has_pending_attachments=has_pending,
+                        initial_chat_dir=first_missing_chat_dir,
+                        is_warning=not (cleanup_ok and failed_n == 0),
                     )
                 elif kind == "cache_cleared":
                     self._end_export_ui()
