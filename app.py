@@ -1936,7 +1936,7 @@ class App(tk.Tk):
             out_root,
             initial_chat_dir=target_dir,
             on_changed=self._refresh_history_and_combo,
-            on_open_preview=lambda jp, **_kw: open_chat_preview(self, jp),
+            on_open_preview=lambda jp, **kw: open_chat_preview(self, jp, **kw),
             on_open_path=self._open_local_path,
             modal=wait,
         )
