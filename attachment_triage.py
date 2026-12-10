@@ -897,3 +897,242 @@ def apply_manual_image_bytes(
             base_dir, out_root=out_root, username=username, split_chars=split_chars
         )
     return {"path": rel_path}
+
+
+_KIND_LABELS = {
+    "image": "图片",
+    "file": "文件",
+    "voice": "语音",
+    "video": "视频",
+}
+
+
+def _match_chat_username(out_root: Path, chat_dir: Path, chat_name: str) -> str:
+    state_path = out_root / export_range.WATERMARK_FILENAME
+    if not state_path.is_file():
+        return ""
+    state = export_range._read_state_file(state_path)
+    chats_map = state.get("chats") or {}
+    dir_name = chat_dir.name
+    for uname, wm in chats_map.items():
+        if isinstance(wm, dict) and str(wm.get("output_dir_name") or "").strip() == dir_name:
+            return str(uname)
+    for uname, wm in chats_map.items():
+        if isinstance(wm, dict) and str(wm.get("chat_name") or "").strip().casefold() == chat_name.casefold():
+            return str(uname)
+    return ""
+
+
+def list_triage_chats(out_root: Path | str) -> list[dict]:
+    """List exported chat directories under out_root with pending attachments or triage records."""
+    root = Path(out_root)
+    if not root.is_dir():
+        return []
+
+    results: list[dict] = []
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return []
+
+    for child in children:
+        if not child.is_dir():
+            continue
+        json_path = child / "chat_full_parsed.json"
+        if not json_path.is_file():
+            continue
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+            continue
+
+        ledger = load_triage_ledger(child)
+        records = ledger.get("records") or {}
+        replay = replay_triage_ledger(data["messages"], ledger, chat_dir=child)
+        missing_summary = export_range.summarize_missing_media(replay.messages)
+        pending_count = int(missing_summary.get("total_count") or 0)
+        triage_record_count = len(replay.ledger.get("records") or records)
+
+        if pending_count <= 0 and triage_record_count <= 0:
+            continue
+
+        chat_name = str(data.get("chat_name") or child.name).strip() or child.name
+        active_records = list((replay.ledger.get("records") or {}).values())
+        ignored_count = sum(1 for r in active_records if r.get("status") == "ignored")
+        resolved_count = sum(1 for r in active_records if r.get("status") in {"manual", "reused"})
+        results.append({
+            "chat_dir": str(child),
+            "chat_name": chat_name,
+            "username": _match_chat_username(root, child, chat_name),
+            "is_group": data.get("chat_type") == "group",
+            "pending_count": pending_count,
+            "triage_record_count": triage_record_count,
+            "ignored_count": ignored_count,
+            "resolved_count": resolved_count,
+            "message_count": len(replay.messages),
+            "json_path": str(json_path),
+        })
+
+    results.sort(key=lambda c: (-c["pending_count"], -c["triage_record_count"], c["chat_name"].casefold()))
+    return results
+
+
+def _extract_date_str(time_str: str) -> str:
+    text = str(time_str or "").strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return "未知日期"
+
+
+def _extract_entry_filename(msg: dict, media: dict, kind: str, rec: dict | None) -> str:
+    name = str(media.get("name") or "").strip()
+    if name:
+        return name
+    if kind == "file":
+        content = str(msg.get("content") or "").strip()
+        if content.startswith("[文件]"):
+            parsed = content[len("[文件]") :].strip()
+            if parsed:
+                return parsed
+    if rec and rec.get("filename"):
+        return str(rec["filename"]).strip()
+    rel_path = str(media.get("path") or "").strip()
+    if rel_path:
+        return Path(rel_path).name
+    return ""
+
+
+def _format_context_item(msg: dict, idx: int) -> dict:
+    time_full = str(msg.get("time") or "").strip()
+    sender = str(msg.get("sender") or "未知").strip() or "未知"
+    mtype = str(msg.get("type") or "").strip()
+    content = str(msg.get("content") or "").strip()
+    media = msg.get("media") if isinstance(msg.get("media"), dict) else {}
+    transcript = str(msg.get("transcript") or media.get("transcript") or "").strip()
+    if transcript:
+        display = f"[语音] {transcript}" if (not content or content == "[语音]") else f"{content}（转写：{transcript}）"
+    else:
+        display = content or (f"[{mtype}]" if mtype else "")
+    return {
+        "msg_index": idx,
+        "time": time_full,
+        "sender": sender,
+        "type": mtype,
+        "content": content,
+        "transcript": transcript,
+        "display": display,
+    }
+
+
+def _is_triage_candidate_message(msg: dict) -> bool:
+    media = msg.get("media")
+    if not isinstance(media, dict):
+        return False
+    if media.get("source") == "finder_feed":
+        return False
+    triage_status = str(media.get("triage_status") or "").strip()
+    if triage_status in VALID_STATUSES:
+        return True
+    if media.get("available") is not False:
+        return False
+    kind = str(media.get("kind") or "").strip()
+    if kind == "voice":
+        transcript = str(msg.get("transcript") or media.get("transcript") or "").strip()
+        if transcript:
+            return False
+    return True
+
+
+def _build_triage_entry(
+    messages: list[dict],
+    idx: int,
+    msg: dict,
+    *,
+    skey: str,
+    rec: dict | None,
+    context_window: int,
+) -> dict:
+    media = msg.get("media") if isinstance(msg.get("media"), dict) else {}
+    kind = _infer_media_kind(msg, rec)
+    kind_label = _KIND_LABELS.get(kind, "附件")
+    time_full = str(msg.get("time") or "").strip()
+    triage_status = str(media.get("triage_status") or "").strip() or "pending"
+    triage_reason = str(media.get("triage_reason") or (rec.get("reason") if rec else "") or "").strip()
+    triage_source = str(media.get("triage_source") or (rec.get("source") if rec else "") or "").strip()
+    reason = str(media.get("reason") or ("未在本地缓存找到" if triage_status == "pending" else "")).strip()
+    win = max(0, int(context_window))
+    before = [_format_context_item(messages[i], i) for i in range(max(0, idx - win), idx)]
+    after = [_format_context_item(messages[i], i) for i in range(idx + 1, min(len(messages), idx + 1 + win))]
+    return {
+        "key": skey,
+        "dedup_key": list(msg_dedup_key(msg)),
+        "msg_index": idx,
+        "time": time_full,
+        "date": _extract_date_str(time_full),
+        "sender": str(msg.get("sender") or "未知"),
+        "kind": kind,
+        "kind_label": kind_label,
+        "filename": _extract_entry_filename(msg, media, kind, rec),
+        "reason": reason,
+        "triage_status": triage_status,
+        "triage_reason": triage_reason,
+        "triage_source": triage_source,
+        "media_path": _normalize_rel_path(media.get("path")),
+        "before_context": before,
+        "after_context": after,
+        "msg": msg,
+    }
+
+
+def build_triage_entries(chat_dir: Path | str, context_window: int = 3) -> dict:
+    """Build structured triage entries with surrounding chat context for a chat directory."""
+    base_dir = Path(chat_dir)
+    json_path = base_dir / "chat_full_parsed.json"
+    if not json_path.is_file():
+        raise FileNotFoundError(f"未找到会话解析文件：{json_path}")
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"读取 {json_path} 失败：{exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        raise ValueError(f"无效的会话解析结构：{json_path}")
+
+    ledger = load_triage_ledger(base_dir)
+    replay = replay_triage_ledger(data["messages"], ledger, chat_dir=base_dir)
+    messages = replay.messages
+    records = replay.ledger.get("records") or {}
+    missing_summary = export_range.summarize_missing_media(messages)
+
+    entries: list[dict] = []
+    counts = {"pending": 0, "ignored": 0, "manual": 0, "reused": 0, "total": 0}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or not _is_triage_candidate_message(msg):
+            continue
+        skey = serialize_msg_key(msg)
+        entry = _build_triage_entry(
+            messages,
+            idx,
+            msg,
+            skey=skey,
+            rec=records.get(skey),
+            context_window=context_window,
+        )
+        entries.append(entry)
+        st = entry["triage_status"]
+        if st in counts:
+            counts[st] += 1
+        counts["total"] += 1
+
+    chat_name = str(data.get("chat_name") or base_dir.name).strip() or base_dir.name
+    return {
+        "chat_dir": str(base_dir),
+        "chat_name": chat_name,
+        "is_group": data.get("chat_type") == "group",
+        "json_path": str(json_path),
+        "message_count": len(messages),
+        "pending_count": int(missing_summary.get("total_count") or 0),
+        "counts": counts,
+        "entries": entries,
+    }
