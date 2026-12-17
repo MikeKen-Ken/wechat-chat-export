@@ -12,10 +12,12 @@ on:
       - "app_config.py"
       - "app_range_ui.py"
       - "app_schedule_ui.py"
+      - "app_triage_ui.py"
       - "ui_theme.py"
       - "app_log_ui.py"
       - "window_utils.py"
       - "asr_engine.py"
+      - "attachment_triage.py"
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
@@ -24,6 +26,7 @@ on:
       - "preview.py"
       - "scheduler.py"
       - "wechat_data_dirs.py"
+      - "mcp_server/**"
       - "tests/**"
       - "requirements.txt"
       - "README.md"
@@ -39,10 +42,12 @@ on:
       - "app_config.py"
       - "app_range_ui.py"
       - "app_schedule_ui.py"
+      - "app_triage_ui.py"
       - "ui_theme.py"
       - "app_log_ui.py"
       - "window_utils.py"
       - "asr_engine.py"
+      - "attachment_triage.py"
       - "cli.py"
       - "export_range.py"
       - "exporter_core.py"
@@ -51,6 +56,7 @@ on:
       - "preview.py"
       - "scheduler.py"
       - "wechat_data_dirs.py"
+      - "mcp_server/**"
       - "tests/**"
       - "requirements.txt"
       - "README.md"
@@ -164,7 +170,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile app.py app_config.py app_range_ui.py app_schedule_ui.py app_log_ui.py ui_theme.py window_utils.py asr_engine.py cli.py export_range.py exporter_core.py gpu_asr_worker.py llm_formatter.py preview.py scheduler.py wechat_data_dirs.py
+          python -m py_compile app.py app_config.py app_range_ui.py app_schedule_ui.py app_log_ui.py app_triage_ui.py attachment_triage.py ui_theme.py window_utils.py asr_engine.py cli.py export_range.py exporter_core.py gpu_asr_worker.py llm_formatter.py preview.py scheduler.py wechat_data_dirs.py mcp_server/chat_bridge.py mcp_server/customer_profile.py mcp_server/decision_ledger.py mcp_server/server.py
 
       - name: Unit tests
         shell: pwsh
