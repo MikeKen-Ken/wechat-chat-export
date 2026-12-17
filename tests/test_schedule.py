@@ -283,6 +283,8 @@ class SchedulerUnitTests(unittest.TestCase):
             self.assertIn("+7", res3["summary"])
             self.assertTrue(exp_mock.call_args.kwargs["incremental"])
             self.assertTrue(exp_mock.call_args.kwargs["overwrite_existing"])
+            self.assertFalse(exp_mock.call_args.kwargs["allow_repair_only_asr"])
+            self.assertTrue(exp_mock.call_args.kwargs["fallback_on_asr_startup_error"])
             self.assertEqual(scheduler.load_schedule(cfg_p)["last_status"], "ok")
 
     def test_run_history_persistence_truncation_and_detail_recording(self):

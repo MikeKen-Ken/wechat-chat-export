@@ -14,6 +14,9 @@ import tempfile
 
 WATERMARK_FILENAME = ".export_state.json"
 MISSING_MEDIA_REPORT_FILENAME = "待下载附件清单.txt"
+PARSER_SCHEMA_VERSION = 3
+UPGRADEABLE_SPECIAL_TYPES = frozenset({42, 48, 49, 50, 66, 10000, 10002, 11000})
+UPGRADEABLE_IMAGE_THUMB_VARIANTS = frozenset({"thumbnail-cache", "thumbnail-dat"})
 _DATE_FORMATS = (
     ("%Y-%m-%d %H:%M:%S", False),
     ("%Y-%m-%d %H:%M", False),
@@ -381,8 +384,32 @@ def _is_after_watermark(row: dict, watermark: dict | None) -> bool:
 
 def _low_type(t) -> int | None:
     if isinstance(t, int) and t > 0xFFFF:
-        return t & 0xFF
+        base = t & 0xFFFFFFFF
+        return base if base <= 0xFFFF else (base & 0xFF)
     return t
+
+
+def _is_upgradeable_thumbnail_image(row: dict, old_msg: dict, opts: dict | None) -> bool:
+    """判断历史缩略图消息是否具备升级为高清/原图的条件。"""
+    if not opts or not opts.get("images") or not isinstance(old_msg, dict):
+        return False
+    if _low_type(row.get("local_type")) != 3:
+        return False
+    old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+    if not isinstance(old_media, dict):
+        return False
+    if old_media.get("triage_status") == "ignored":
+        return False
+    if old_media.get("available") is not True:
+        return False
+    if old_media.get("variant") not in UPGRADEABLE_IMAGE_THUMB_VARIANTS:
+        return False
+    if old_media.get("wxgf_fallback"):
+        return False
+    can_upgrade = opts.get("can_upgrade_thumbnail_image")
+    if callable(can_upgrade):
+        return bool(can_upgrade(row))
+    return bool(opts.get("upgrade_thumbnail_images"))
 
 
 def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
@@ -397,7 +424,7 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
     media_failed = isinstance(old_media, dict) and (old_media.get("available") is False or is_reused)
 
     if lt == 3:
-        return bool(opts.get("images") and media_failed)
+        return bool(opts.get("images") and (media_failed or _is_upgradeable_thumbnail_image(row, old_msg, opts)))
     if lt == 49:
         return bool(
             opts.get("files")
@@ -423,6 +450,10 @@ def _needs_media_repair(row: dict, old_msg: dict, opts: dict | None) -> bool:
         if opts.get("voices") and media_failed:
             return True
         if opts.get("transcribe") and isinstance(old_media, dict):
+            empty_check = opts.get("is_voice_empty_cached")
+            voice_sha = str(old_media.get("voice_sha256") or "").strip()
+            if callable(empty_check) and voice_sha and empty_check(voice_sha):
+                return False
             return True
     return False
 
@@ -475,8 +506,9 @@ def classify_incremental_candidates(
     *,
     retry_media_opts: dict | None = None,
     date_range: DateRangeSpec | None = None,
+    existing_schema_version: int | None = None,
 ) -> dict:
-    """Partition DB index rows into missing (tail + historical backfill) and repair candidates."""
+    """Partition DB index rows into missing (tail + historical backfill), repair, and schema-upgrade candidates."""
     scoped_rows = (
         filter_rows_by_date(index_rows, date_range)
         if date_range is not None
@@ -485,6 +517,13 @@ def classify_incremental_candidates(
     missing_rows: list[dict] = []
     repair_rows: list[dict] = []
     repair_keys: set[tuple] = set()
+    thumb_upgrade_keys: set[tuple] = set()
+    parse_upgrade_rows: list[dict] = []
+    parse_upgrade_keys: set[tuple] = set()
+    need_schema_upgrade = (
+        existing_schema_version is not None
+        and int(existing_schema_version) < PARSER_SCHEMA_VERSION
+    )
     backfill_count = 0
     tail_new_count = 0
     backfill_dates: Counter[str] = Counter()
@@ -510,14 +549,62 @@ def classify_incremental_candidates(
         elif _needs_media_repair(row, old_msg, retry_media_opts):
             repair_rows.append(row)
             repair_keys.add(k)
+            old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+            old_failed = isinstance(old_media, dict) and (
+                old_media.get("available") is False or old_media.get("triage_status") == "reused"
+            )
+            if not old_failed and _is_upgradeable_thumbnail_image(row, old_msg, retry_media_opts):
+                thumb_upgrade_keys.add(k)
+        elif need_schema_upgrade:
+            raw_lt = row.get("local_type")
+            lt = _low_type(raw_lt)
+            if lt in UPGRADEABLE_SPECIAL_TYPES or (isinstance(raw_lt, int) and raw_lt > 0xFFFF):
+                parse_upgrade_rows.append(row)
+                parse_upgrade_keys.add(k)
+
+    deferred_asr_repair_count = 0
+    if (
+        not missing_rows
+        and repair_rows
+        and retry_media_opts
+        and retry_media_opts.get("skip_asr_only_repair_when_no_new")
+        and not retry_media_opts.get("retranscribe")
+    ):
+        pos_check = retry_media_opts.get("is_voice_positive_cached")
+        kept_repairs: list[dict] = []
+        kept_keys: set[tuple] = set()
+        for row in repair_rows:
+            k = msg_dedup_key(row)
+            old_msg = existing_map.get(k) or {}
+            old_media = old_msg.get("media") if isinstance(old_msg.get("media"), dict) else None
+            is_asr_only_voice = (
+                _low_type(row.get("local_type")) == 34
+                and isinstance(old_media, dict)
+                and old_media.get("available") is True
+                and old_media.get("triage_status") != "reused"
+            )
+            voice_sha = str((old_media or {}).get("voice_sha256") or "").strip()
+            has_positive_cache = bool(callable(pos_check) and voice_sha and pos_check(voice_sha))
+            if is_asr_only_voice and not has_positive_cache:
+                deferred_asr_repair_count += 1
+                continue
+            kept_repairs.append(row)
+            kept_keys.add(k)
+        repair_rows = kept_repairs
+        repair_keys = kept_keys
 
     return {
         "missing_rows": missing_rows,
         "repair_rows": repair_rows,
         "repair_keys": repair_keys,
+        "thumb_upgrade_keys": thumb_upgrade_keys,
+        "thumb_upgrade_count": len(thumb_upgrade_keys),
+        "parse_upgrade_rows": parse_upgrade_rows,
+        "parse_upgrade_keys": parse_upgrade_keys,
         "backfill_count": backfill_count,
         "backfill_dates": dict(sorted(backfill_dates.items())),
         "tail_new_count": tail_new_count,
+        "deferred_asr_repair_count": deferred_asr_repair_count,
     }
 
 
@@ -538,6 +625,9 @@ def build_smart_diff_plan(
     backfill_n = int(diff_info.get("backfill_count") or 0)
     tail_n = int(diff_info.get("tail_new_count") or 0)
     repair_n = len(diff_info.get("repair_rows") or [])
+    thumb_upgrade_n = int(diff_info.get("thumb_upgrade_count") or 0)
+    missing_repair_n = max(0, repair_n - thumb_upgrade_n)
+    upgrade_n = len(diff_info.get("parse_upgrade_rows") or [])
     day_cnt = len(diff_info.get("backfill_dates") or {})
 
     parts = []
@@ -545,8 +635,12 @@ def build_smart_diff_plan(
         parts.append(f"补漏 {day_cnt} 天共 {backfill_n} 条")
     if tail_n > 0:
         parts.append(f"新增 {tail_n} 条")
-    if repair_n > 0:
-        parts.append(f"重检缺失附件 {repair_n} 条")
+    if missing_repair_n > 0:
+        parts.append(f"重检缺失附件 {missing_repair_n} 条")
+    if thumb_upgrade_n > 0:
+        parts.append(f"升级历史缩略图 {thumb_upgrade_n} 条")
+    if upgrade_n > 0:
+        parts.append(f"升级解析历史特殊消息 {upgrade_n} 条")
     detail = " + ".join(parts) if parts else "无新增或缺失"
     if date_range is not None:
         scope_label = f"智能增量（{detail}；日期 {_describe_date_range(date_range)}）"
@@ -758,6 +852,9 @@ def _peek_parsed_json_header(json_path: Path) -> dict:
     m_cnt = re.search(r'"message_count"\s*:\s*(\d+)', head)
     if m_cnt:
         info["message_count"] = int(m_cnt.group(1))
+    m_schema = re.search(r'"parser_schema_version"\s*:\s*(\d+)', head)
+    if m_schema:
+        info["parser_schema_version"] = int(m_schema.group(1))
     return info
 
 

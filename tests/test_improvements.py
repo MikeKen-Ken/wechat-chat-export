@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import importlib.util
 import json
 import os
@@ -1152,6 +1153,406 @@ class ExternalGPUASRTests(unittest.TestCase):
                     rec.close()
 
             self.assertEqual(res, [("布老师：今天下午三点开会 (布老师)", None)])
+
+    def test_asr_negative_cache_roundtrip_and_empty_reason_classification(self):
+        self.assertTrue(asr_engine.is_empty_transcript_reason("GPU 语音识别未返回文字"))
+        self.assertTrue(asr_engine.is_empty_transcript_reason("本地语音识别未返回文字"))
+        self.assertTrue(asr_engine.is_empty_transcript_reason("WAV 没有音频采样"))
+        self.assertFalse(asr_engine.is_empty_transcript_reason("GPU 推理超时（>300s）"))
+        self.assertFalse(asr_engine.is_empty_transcript_reason("GPU 引擎启动失败：退出码 0xC0000005"))
+        self.assertFalse(asr_engine.is_empty_transcript_reason(None))
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = Path(td) / "voice_asr_cache.json"
+            k_empty = asr_engine.make_asr_cache_key("sha_empty", "qwen3_asr_1_7b_gpu", "")
+            k_text = asr_engine.make_asr_cache_key("sha_text", "qwen3_asr_1_7b_gpu", "")
+            asr_engine.save_asr_cache(cache_path, {k_empty: "", k_text: "有文字内容"})
+
+            loaded = asr_engine.read_asr_cache_file(cache_path)
+            self.assertEqual(asr_engine.lookup_asr_cache(loaded, "sha_empty", "qwen3_asr_1_7b_gpu", ""), "")
+            self.assertEqual(asr_engine.lookup_asr_cache(loaded, "sha_text", "qwen3_asr_1_7b_gpu", ""), "有文字内容")
+            self.assertIsNone(asr_engine.lookup_asr_cache(loaded, "sha_missing", "qwen3_asr_1_7b_gpu", ""))
+            # Model/hotword isolation still holds for negative cache
+            self.assertIsNone(asr_engine.lookup_asr_cache(loaded, "sha_empty", "qwen3_asr", ""))
+
+    def test_empty_asr_negative_cache_prevents_repeated_gpu_startup_and_respects_retranscribe(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            table_hash = hashlib.md5(b"wxid_client").hexdigest()
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'CREATE TABLE "Msg_{table_hash}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{table_hash}" VALUES (1, 34, 101, 2, 1700000001, "", NULL, NULL, NULL, 10)'
+            )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "布老师"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": "empty_voice_sha",
+                    "previewable": False,
+                }, None, ""
+
+            class FakeEmptyGPURecognizer:
+                gpu_name = "RTX 5060 Ti"
+                vram_free_mb = 4096
+                supports_cancel = True
+                def __init__(self):
+                    self.calls = 0
+                def transcribe_batch(self, wavs, cancel_event=None):
+                    self.calls += 1
+                    return [("", "GPU 语音识别未返回文字") for _ in wavs]
+                def close(self):
+                    pass
+
+            cache_path = root / "voice_asr_cache.json"
+            fake_gpu = FakeEmptyGPURecognizer()
+
+            def _load_real_cache(_out_root):
+                return cache_path, asr_engine.read_asr_cache_file(cache_path)
+
+            # 1. First export: runs GPU, returns empty speech, records negative cache
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", return_value=fake_gpu) as create_mock,
+            ):
+                res1 = core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+            self.assertEqual(create_mock.call_count, 1)
+            self.assertEqual(res1["media_stats"]["voice_transcripts_failed"], 1)
+            saved_cache = asr_engine.read_asr_cache_file(cache_path)
+            cache_key = asr_engine.make_asr_cache_key("empty_voice_sha", "qwen3_asr_1_7b_gpu", "")
+            self.assertEqual(saved_cache.get(cache_key), "")
+
+            # 2. Second incremental export with 0 new messages -> negative cache skips repair, NO GPU startup
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=AssertionError("GPU must not start on negatively-cached empty voice")),
+            ):
+                res2 = core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+            self.assertTrue(res2["no_new_messages"])
+
+            # 3. Third incremental export with a new text message -> STILL does NOT start GPU for old empty voice
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'INSERT INTO "Msg_{table_hash}" VALUES (2, 1, 102, 2, 1700000002, "文字新消息", NULL, NULL, NULL, 20)'
+            )
+            conn.commit()
+            conn.close()
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=AssertionError("GPU must not start when only text is added")),
+            ):
+                res3 = core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+            self.assertEqual(res3["added_message_count"], 1)
+
+            # 4. retranscribe=True bypasses negative cache and invokes recognizer
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", return_value=fake_gpu) as retrans_mock,
+            ):
+                core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    retranscribe=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+            self.assertEqual(retrans_mock.call_count, 1)
+
+    def test_transient_asr_error_is_not_negatively_cached_and_background_skips_repair_only_gpu(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            table_hash = hashlib.md5(b"wxid_client").hexdigest()
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'CREATE TABLE "Msg_{table_hash}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{table_hash}" VALUES (1, 34, 201, 2, 1700000001, "", NULL, NULL, NULL, 10)'
+            )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "布老师"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": "timeout_voice_sha",
+                    "previewable": False,
+                }, None, ""
+
+            class FakeTimeoutGPU:
+                gpu_name = "RTX 5060 Ti"
+                vram_free_mb = 4096
+                supports_cancel = True
+                def transcribe_batch(self, wavs, cancel_event=None):
+                    return [("", "GPU 推理超时（>300s）") for _ in wavs]
+                def close(self):
+                    pass
+
+            cache_path = root / "voice_asr_cache.json"
+
+            def _load_real_cache(_out_root):
+                return cache_path, asr_engine.read_asr_cache_file(cache_path)
+
+            # 1. Transient timeout must NOT write negative cache
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", return_value=FakeTimeoutGPU()),
+            ):
+                core._export_chat_impl(
+                    out_root=root / "exports",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                )
+            self.assertEqual(asr_engine.read_asr_cache_file(cache_path), {})
+
+            # 2. Scheduled/MCP mode (allow_repair_only_asr=False) with 0 new messages skips GPU even without negative cache
+            logs = []
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=AssertionError("Background mode must not start GPU when no new messages")),
+            ):
+                res_bg = core._export_chat_impl(
+                    out_root=root / "exports",
+                    progress=logs.append,
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                    allow_repair_only_asr=False,
+                )
+            self.assertTrue(res_bg["no_new_messages"])
+            self.assertTrue(any("未启动 GPU" in line for line in logs))
+
+    def test_background_gpu_startup_error_falls_back_to_cpu_or_saves_messages(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            msg_db = root / "message_0.db"
+            table_hash = hashlib.md5(b"wxid_client").hexdigest()
+            conn = sqlite3.connect(msg_db)
+            conn.execute(
+                f'CREATE TABLE "Msg_{table_hash}" ('
+                "local_id INTEGER, local_type INTEGER, server_id INTEGER, "
+                "real_sender_id INTEGER, create_time INTEGER, message_content TEXT, "
+                "source TEXT, compress_content BLOB, packed_info_data BLOB, sort_seq INTEGER)"
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{table_hash}" VALUES (1, 1, 301, 2, 1700000001, "重要文字消息", NULL, NULL, NULL, 10)'
+            )
+            conn.execute(
+                f'INSERT INTO "Msg_{table_hash}" VALUES (2, 34, 302, 2, 1700000002, "", NULL, NULL, NULL, 20)'
+            )
+            conn.commit()
+            conn.close()
+
+            class FakeDB:
+                _db_files = []
+                def _message_dbs(self):
+                    return ["message/message_0.db"]
+                def _open(self, rel):
+                    return sqlite3.connect(msg_db.as_uri() + "?mode=ro", uri=True)
+                def _nickname_index(self):
+                    return {"wxid_self": "我", "wxid_client": "布老师"}
+                def get_self_info(self):
+                    return {"username": "wxid_self"}
+
+            def fake_write_voice(_db, row, _uname, voice_dir, **_kw):
+                voice_dir.mkdir(parents=True, exist_ok=True)
+                wav = voice_dir / f"{row['sort_seq']}_{row['local_id']}.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                return {
+                    "kind": "voice",
+                    "path": str(wav),
+                    "silk_path": None,
+                    "format": "wav",
+                    "decoded": True,
+                    "transcript": "",
+                    "voice_sha256": "fb_sha_1",
+                    "previewable": False,
+                }, None, ""
+
+            class FakeCPURecognizer:
+                def transcribe_wav(self, _wav_path):
+                    return "CPU 降级转写成功", None
+
+            def _create_side_effect(model_id, **_kw):
+                if model_id == "qwen3_asr_1_7b_gpu":
+                    raise RuntimeError("GPU 引擎启动失败：退出码 0xC0000005")
+                return FakeCPURecognizer()
+
+            cache_path = root / "voice_asr_cache.json"
+
+            def _load_real_cache(_out_root):
+                return cache_path, asr_engine.read_asr_cache_file(cache_path)
+
+            # Case 1: GPU crashes on startup, CPU fallback succeeds & caches under CPU key (not GPU key)
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(core, "local_asr_status", return_value=(True, "")),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=_create_side_effect),
+            ):
+                res_cpu = core._export_chat_impl(
+                    out_root=root / "exports_cpu",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                    fallback_on_asr_startup_error=True,
+                )
+            self.assertEqual(res_cpu["message_count"], 2)
+            self.assertEqual(res_cpu["media_stats"]["voice_transcripts"], 1)
+            saved = asr_engine.read_asr_cache_file(cache_path)
+            self.assertEqual(
+                saved.get(asr_engine.make_asr_cache_key("fb_sha_1", asr_engine.DEFAULT_ASR_MODEL, "")),
+                "CPU 降级转写成功",
+            )
+            self.assertNotIn(
+                asr_engine.make_asr_cache_key("fb_sha_1", "qwen3_asr_1_7b_gpu", ""),
+                saved,
+            )
+
+            # Case 2: GPU crashes and CPU model is unavailable -> still saves text messages without raising or negative caching
+            cache_path.unlink(missing_ok=True)
+            with (
+                patch.object(core, "MediaDownloader", return_value=Mock()),
+                patch.object(core, "_find_rust_silk", return_value=Path("rust-silk.exe")),
+                patch.object(core, "_write_voice_from_row", side_effect=fake_write_voice),
+                patch.object(
+                    core,
+                    "local_asr_status",
+                    side_effect=lambda mid, **_kw: (mid == "qwen3_asr_1_7b_gpu", "CPU 模型未安装"),
+                ),
+                patch.object(core, "_load_asr_cache", side_effect=_load_real_cache),
+                patch.object(core, "_create_local_asr_recognizer", side_effect=RuntimeError("GPU 引擎启动失败：退出码 0xC0000005")),
+            ):
+                res_skip = core._export_chat_impl(
+                    out_root=root / "exports_skip",
+                    db=FakeDB(),
+                    contact={"username": "wxid_client", "name": "布老师"},
+                    export_voices=True,
+                    transcribe_voices=True,
+                    incremental=True,
+                    asr_model="qwen3_asr_1_7b_gpu",
+                    fallback_on_asr_startup_error=True,
+                )
+            self.assertEqual(res_skip["message_count"], 2)
+            self.assertIn("重要文字消息", Path(res_skip["txt"]).read_text(encoding="utf-8-sig"))
+            self.assertEqual(res_skip["media_stats"]["voice_transcripts_failed"], 1)
+            self.assertEqual(asr_engine.read_asr_cache_file(cache_path), {})
 
 
 if __name__ == "__main__":

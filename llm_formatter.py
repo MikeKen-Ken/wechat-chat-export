@@ -11,7 +11,12 @@ import re
 import stat
 from urllib.parse import quote
 
-from export_range import _safe_int, msg_dedup_key as _msg_dedup_key
+from export_range import (
+    PARSER_SCHEMA_VERSION,
+    _low_type,
+    _safe_int,
+    msg_dedup_key as _msg_dedup_key,
+)
 
 _DATE_BANNER_RE = re.compile(r"^========== (\d{4}-\d{2}-\d{2}) ==========", re.M)
 
@@ -144,7 +149,8 @@ def _compact_message_body(msg: dict) -> tuple[str, bool]:
     transcript = str(msg.get("transcript") or (media or {}).get("transcript") or "").strip()
 
     # Voice message: inline transcript directly so LLM reads speech without extra path noise.
-    if msg_type == "语音" or msg.get("type_code") == 34:
+    lt = _low_type(msg.get("type_code"))
+    if msg_type == "语音" or lt == 34:
         if transcript:
             return f"[语音] {transcript}", False
         return "[语音]", False
@@ -156,9 +162,10 @@ def _compact_message_body(msg: dict) -> tuple[str, bool]:
 
     display = content or (f"[{msg_type}]" if msg_type else "[消息]")
     is_plain_text = (
-        msg.get("type_code") in (1, None)
+        lt in (1, None)
         and msg_type == "文本"
         and not display.startswith("[")
+        and "\n" not in display
         and "\n    ↳ " not in display
     )
     return display, is_plain_text
@@ -558,6 +565,7 @@ def merge_chat_exports(
         json.dumps(
             {
                 "exporter_version": version,
+                "parser_schema_version": PARSER_SCHEMA_VERSION,
                 "chat_type": "group" if is_group else "private",
                 "chat_name": chat_name,
                 "export_mode": "merged",

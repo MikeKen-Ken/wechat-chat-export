@@ -153,6 +153,59 @@ class ExportRangeTriageRuleTests(unittest.TestCase):
         )
         self.assertEqual([r["local_id"] for r in diff_retrans["repair_rows"]], [2, 3, 4, 5])
 
+    def test_classify_skips_empty_cached_voices_and_defers_asr_repair_when_no_new_messages(self):
+        import export_range
+
+        index_rows = [
+            {"local_id": 1, "local_type": 34, "sort_seq": 100, "server_id": 201, "create_time": 1700000001, "_db_rel": "m0"},
+            {"local_id": 2, "local_type": 34, "sort_seq": 200, "server_id": 202, "create_time": 1700000002, "_db_rel": "m0"},
+            {"local_id": 3, "local_type": 3, "sort_seq": 300, "server_id": 203, "create_time": 1700000003, "_db_rel": "m0"},
+        ]
+        existing_map = {
+            ("srv", "201"): {
+                "server_id": "201",
+                "transcript": None,
+                "media": {"kind": "voice", "available": True, "path": "media/voices/100_1.wav", "voice_sha256": "sha_empty"},
+            },
+            ("srv", "202"): {
+                "server_id": "202",
+                "transcript": None,
+                "media": {"kind": "voice", "available": True, "path": "media/voices/200_2.wav", "voice_sha256": "sha_uncached"},
+            },
+            ("srv", "203"): {
+                "server_id": "203",
+                "media": {"kind": "image", "available": False, "path": None},
+            },
+        }
+        wm = {"last_sort_seq": 300, "last_local_id": 3, "last_create_time": 1700000003}
+        opts_bg = {
+            "images": True,
+            "files": True,
+            "voices": True,
+            "videos": True,
+            "transcribe": True,
+            "retranscribe": False,
+            "is_voice_empty_cached": lambda sha: sha == "sha_empty",
+            "is_voice_positive_cached": lambda _sha: False,
+            "skip_asr_only_repair_when_no_new": True,
+        }
+        # No missing_rows -> empty-cached 201 skipped, uncached ASR-only 202 deferred, missing image 203 kept
+        diff_no_new = export_range.classify_incremental_candidates(
+            index_rows, existing_map, wm, retry_media_opts=opts_bg,
+        )
+        self.assertEqual([r["local_id"] for r in diff_no_new["repair_rows"]], [3])
+        self.assertEqual(diff_no_new["deferred_asr_repair_count"], 1)
+
+        # With a new message -> 201 still skipped by negative cache, 202 enters repair along with 203
+        index_with_new = index_rows + [
+            {"local_id": 4, "local_type": 1, "sort_seq": 400, "server_id": 204, "create_time": 1700000004, "_db_rel": "m0"},
+        ]
+        diff_with_new = export_range.classify_incremental_candidates(
+            index_with_new, existing_map, wm, retry_media_opts=opts_bg,
+        )
+        self.assertEqual([r["local_id"] for r in diff_with_new["repair_rows"]], [2, 3])
+        self.assertEqual(diff_with_new["deferred_asr_repair_count"], 0)
+
 
 class LedgerIOTests(unittest.TestCase):
     def test_serialize_msg_key_matches_raw_row_and_parsed_msg(self):

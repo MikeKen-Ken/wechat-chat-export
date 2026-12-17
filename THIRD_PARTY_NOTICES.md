@@ -4,7 +4,7 @@
 
 Repository: https://github.com/fanyuantaier/wechatauto-replica
 
-Version: `1.3.0.3` (PyPI, exact version pin)
+Version: `1.3.0.10` (PyPI, exact version pin)
 License: Apache License 2.0
 
 Used for low-level access to the local Windows WeChat database.

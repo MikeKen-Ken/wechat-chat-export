@@ -21,6 +21,7 @@ import psutil
 from app_config import load_settings, persistent_app_data_dir
 from asr_engine import close_all_active_gpu_recognizers, default_asr_model
 from event_log import append_event
+import export_range
 import exporter_core
 
 TASK_NAME = "WeChatChatExportDaily"
@@ -726,6 +727,7 @@ def _build_schedule_context_hash(targets: list[dict], settings: dict, out_dir: s
         "asr_hotwords": str(settings.get("asr_hotwords") or "").strip(),
         "llm_compact": bool(settings.get("llm_compact", True)),
         "split_chars": int(settings.get("split_chars", 50000)),
+        "parser_schema_version": export_range.PARSER_SCHEMA_VERSION,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -1144,6 +1146,8 @@ def run_scheduled_export(
                     cancel_event=cancel_event,
                     overwrite_existing=True,
                     gpu_engine_dir=gpu_engine_dir,
+                    allow_repair_only_asr=False,
+                    fallback_on_asr_startup_error=True,
                 )
             except Exception as exc:
                 summary = f"定时导出异常：{type(exc).__name__}: {exc}"

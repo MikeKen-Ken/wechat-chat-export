@@ -35,6 +35,8 @@ import asr_engine
 import attachment_triage
 from export_range import (
     ExportPlan,
+    PARSER_SCHEMA_VERSION,
+    UPGRADEABLE_IMAGE_THUMB_VARIANTS,
     build_smart_diff_plan,
     classify_incremental_candidates,
     detect_recent_zero_message_gaps,
@@ -62,7 +64,7 @@ from llm_formatter import (
     write_txt as _llm_write_txt,
 )
 
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.9.1"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 RUST_SILK_URL = (
@@ -77,13 +79,19 @@ TYPE_LABEL = {
     1: "文本",
     3: "图片",
     34: "语音",
+    42: "名片",
     43: "视频",
-    62: "视频",
     47: "动画表情",
     48: "位置",
     49: "文件/链接/卡片",
+    50: "音视频通话",
+    62: "视频",
+    66: "企业微信名片",
     10000: "系统消息",
+    10002: "系统消息",
+    11000: "动画表情",
 }
+SYSTEM_TYPE_CODES = frozenset({10000, 10002})
 
 
 # 微信数据目录下常见的一层容器目录名；账号目录就在它们里面。
@@ -529,13 +537,77 @@ def safe_file_name(name: str, fallback="file") -> str:
 
 def low_type(t):
     if isinstance(t, int) and t > 0xFFFF:
-        return t & 0xFF
+        base = t & 0xFFFFFFFF
+        return base if (base in TYPE_LABEL or base <= 0xFFFF) else (base & 0xFF)
     return t
+
+
+def high_type(t) -> int | None:
+    if isinstance(t, int) and t > 0xFFFFFFFF:
+        return (t >> 32) & 0xFFFFFFFF
+    return None
 
 
 def decompress_zstd(data: bytes) -> bytes:
     with zstd.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
         return reader.read()
+
+
+def _looks_like_readable_text(t: str) -> bool:
+    if not t:
+        return False
+    bad = 0
+    printable = 0
+    for ch in t:
+        if ch in "\n\r\t":
+            printable += 1
+            continue
+        if unicodedata.category(ch) in ("Cc", "Co", "Cs", "Cn"):
+            bad += 1
+        else:
+            printable += 1
+    if printable / len(t) < 0.7:
+        return False
+    return bad / len(t) <= 0.1
+
+
+def _extract_container_text(data: bytes) -> str:
+    """Fallback for WeChat 4.x container headers starting with ZSTD_MAGIC or binary tails."""
+    def _try_off(off: int) -> str:
+        if off >= len(data):
+            return ""
+        chunk = data[off:]
+        if b"\x01\x00" in chunk:
+            chunk = chunk.split(b"\x01\x00", 1)[0]
+        try:
+            text = chunk.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if exc.start > 0:
+                try:
+                    text = chunk[:exc.start].decode("utf-8")
+                except UnicodeDecodeError:
+                    return ""
+            else:
+                return ""
+        text = re.sub(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+", "", text).strip()
+        if not text:
+            return ""
+        if _looks_like_readable_text(text) or any(
+            tag in text for tag in ("<msg", "<appmsg", "<sysmsg", "<voipmsg")
+        ):
+            return text
+        return ""
+
+    hit = _try_off(10)
+    if hit:
+        return hit
+    for off in range(0, min(16, len(data))):
+        if off == 10:
+            continue
+        hit = _try_off(off)
+        if hit:
+            return hit
+    return ""
 
 
 def decode_blob(value) -> str:
@@ -547,16 +619,27 @@ def decode_blob(value) -> str:
         return str(value).strip()
 
     data = bytes(value)
+    text = ""
     if data.startswith(ZSTD_MAGIC):
         try:
             data = decompress_zstd(data)
         except Exception:
-            return ""
+            text = _extract_container_text(data)
+            if not text:
+                return ""
+            data = b""
 
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        text = data.decode("utf-8", errors="ignore")
+    if not text and data:
+        if b"\x01\x00" in data and not any(
+            tag in data for tag in (b"<msg", b"<appmsg", b"<sysmsg", b"<voipmsg")
+        ):
+            head = data.split(b"\x01\x00", 1)[0]
+            if head:
+                data = head
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8", errors="ignore")
 
     text = text.replace("\x00", "").strip()
     positions = [
@@ -565,6 +648,12 @@ def decode_blob(value) -> str:
     ]
     if positions:
         text = text[min(positions):]
+    else:
+        voip_pos = text.find("<voipmsg")
+        if voip_pos >= 0 and (
+            voip_pos == 0 or any(ord(c) < 32 and c not in "\r\n\t" for c in text[:voip_pos])
+        ):
+            text = text[voip_pos:]
     return text.strip()
 
 
@@ -582,6 +671,8 @@ def xml_root(text: str):
             candidate.find("<msg"),
             candidate.find("<appmsg"),
             candidate.find("<sysmsg"),
+            candidate.find("<voipmsg"),
+            candidate.find("<recordinfo"),
         )
         if p >= 0
     ]
@@ -589,7 +680,7 @@ def xml_root(text: str):
         candidate = candidate[min(starts):]
 
     endings = []
-    for closing in ("</msg>", "</appmsg>", "</sysmsg>"):
+    for closing in ("</msg>", "</appmsg>", "</sysmsg>", "</voipmsg>", "</recordinfo>"):
         idx = candidate.rfind(closing)
         if idx >= 0:
             endings.append(idx + len(closing))
@@ -602,25 +693,346 @@ def xml_root(text: str):
         return None
 
 
-def parse_app_message(text: str) -> str:
+_UPGRADE_BOILERPLATE_RE = re.compile(
+    r"(?:当前微信版本不支持展示该内容，请升级至最新版本[。！!]?|如需收钱，请点此升级至最新版本[。！!]?)"
+)
+_TRANSFER_STATUS_MAP = {
+    "1": "发起转账",
+    "3": "已收款",
+    "4": "已退还",
+    "5": "已过期退回",
+    "7": "待确认",
+    "8": "发起转账",
+    "9": "已收款",
+    "10": "已退还",
+}
+_TRANSFER_AMOUNT_RE = re.compile(r"([￥¥]\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
+_FILE_EXT_RE = re.compile(r"\.[0-9A-Za-z]{1,10}$")
+_INLINE_TAG_CLEAN_RE = re.compile(r"<(?:_wc_custom_link_|a)\b[^>]*>(.*?)</(?:_wc_custom_link_|a)>", re.I | re.S)
+_INLINE_IMG_TAG_RE = re.compile(r"<img\b[^>]*/?>", re.I)
+
+
+def _is_upgrade_placeholder_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return bool(low and "support.weixin.qq.com" in low and "upgrade" in low)
+
+
+def _strip_upgrade_boilerplate(text: str) -> str:
+    cleaned = _UPGRADE_BOILERPLATE_RE.sub("", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip(" ｜|:-")
+
+
+def _xml_text_or_attr(node, tag: str) -> str:
+    if node is None:
+        return ""
+    val = node.findtext(tag)
+    if val is None:
+        val = node.get(tag)
+    return clean_text(val or "")
+
+
+def _parse_wcpay_appmsg(appmsg, app_type: str, title: str, desc: str) -> tuple[str, str, dict]:
+    wcpay = appmsg.find("wcpayinfo")
+    if wcpay is None:
+        wcpay = appmsg.find(".//wcpayinfo")
+
+    if app_type == "2000":
+        status_code = _xml_text_or_attr(wcpay, "paysubtype")
+        amount = _xml_text_or_attr(wcpay, "feedesc")
+        memo = _xml_text_or_attr(wcpay, "pay_memo")
+        transfer_id = _xml_text_or_attr(wcpay, "transferid")
+        transaction_id = (
+            _xml_text_or_attr(wcpay, "transcationid")
+            or _xml_text_or_attr(wcpay, "transactionid")
+        )
+        begin_time = _xml_text_or_attr(wcpay, "begintransfertime")
+        invalid_time = _xml_text_or_attr(wcpay, "invalidtime")
+        currency = _xml_text_or_attr(wcpay, "feetype")
+
+        desc_clean = _strip_upgrade_boilerplate(desc)
+        title_clean = _strip_upgrade_boilerplate(title)
+        if not amount:
+            for src_txt in (desc_clean, title_clean):
+                m_amt = _TRANSFER_AMOUNT_RE.search(src_txt)
+                if m_amt:
+                    amount = m_amt.group(1).replace(" ", "")
+                    break
+
+        status_label = ""
+        if status_code:
+            status_label = _TRANSFER_STATUS_MAP.get(status_code) or f"状态({status_code})"
+
+        head = " ".join(p for p in (status_label, amount) if p)
+        if not head and desc_clean:
+            head = desc_clean
+        elif not head and title_clean and title_clean != "微信转账":
+            head = title_clean
+
+        body = f"[转账] {head}" if head else "[转账]"
+        if memo:
+            body += f"｜备注：{memo}"
+
+        pay_info = {
+            k: v for k, v in {
+                "kind": "transfer",
+                "amount": amount or None,
+                "status_code": status_code or None,
+                "status_label": status_label or None,
+                "memo": memo or None,
+                "transfer_id": transfer_id or None,
+                "transaction_id": transaction_id or None,
+                "begin_transfer_time": begin_time or None,
+                "invalid_time": invalid_time or None,
+                "currency": currency or None,
+            }.items() if v is not None
+        }
+        return body, "转账", pay_info
+
+    if app_type in {"2001", "2002"}:
+        sender_title = _xml_text_or_attr(wcpay, "sendertitle")
+        receiver_title = _xml_text_or_attr(wcpay, "receivertitle")
+        scene_text = _xml_text_or_attr(wcpay, "scenetext")
+        pay_msg_id = _xml_text_or_attr(wcpay, "paymsgid")
+        title_clean = _strip_upgrade_boilerplate(title)
+        desc_clean = _strip_upgrade_boilerplate(desc)
+        greeting = (
+            sender_title
+            or receiver_title
+            or scene_text
+            or (title_clean if title_clean not in {"", "微信红包"} else "")
+            or (desc_clean if desc_clean not in {"", "查看红包"} else "")
+        )
+        body = f"[红包] {greeting}" if greeting else "[红包]"
+        pay_info = {
+            k: v for k, v in {
+                "kind": "red_packet",
+                "greeting": greeting or None,
+                "scene": scene_text or None,
+                "pay_msg_id": pay_msg_id or None,
+            }.items() if v is not None
+        }
+        return body, "红包", pay_info
+
+    # app_type == "2003": 群收款
+    title_clean = _strip_upgrade_boilerplate(title)
+    desc_clean = _strip_upgrade_boilerplate(desc)
+    bill_no = _xml_text_or_attr(wcpay, "billno")
+    amount = _xml_text_or_attr(wcpay, "feedesc")
+    parts = [p for p in (title_clean, desc_clean if desc_clean != title_clean else "", amount) if p]
+    body = f"[群收款] {'｜'.join(parts)}" if parts else "[群收款]"
+    pay_info = {
+        k: v for k, v in {
+            "kind": "group_collect",
+            "title": title_clean or None,
+            "desc": desc_clean or None,
+            "amount": amount or None,
+            "bill_no": bill_no or None,
+        }.items() if v is not None
+    }
+    return body, "群收款", pay_info
+
+
+def _parse_location_node(loc_node) -> tuple[str, dict | None]:
+    if loc_node is None:
+        return "[位置]", None
+    poiname = clean_text(loc_node.get("poiname") or loc_node.findtext("poiname") or "")
+    label = clean_text(loc_node.get("label") or loc_node.findtext("label") or "")
+    x = clean_text(loc_node.get("x") or loc_node.findtext("lat") or "")
+    y = clean_text(loc_node.get("y") or loc_node.findtext("lng") or "")
+    if poiname and label and poiname != label:
+        text = f"[位置] {poiname}（{label}）"
+    elif poiname or label:
+        text = f"[位置] {poiname or label}"
+    else:
+        text = "[位置]"
+    info = {
+        k: v for k, v in {
+            "poiname": poiname or None,
+            "label": label or None,
+            "lat": x or None,
+            "lng": y or None,
+        }.items() if v is not None
+    }
+    return text, (info or None)
+
+
+def _parse_record_items(record_raw: str, *, _depth: int = 0) -> list[dict]:
+    if not record_raw or _depth > 3:
+        return []
+    xml_text = record_raw.strip()
+    if "<recordinfo" not in xml_text and "<datalist" not in xml_text:
+        xml_text = html.unescape(xml_text)
+    root = xml_root(xml_text)
+    if root is None:
+        try:
+            root = ET.fromstring(xml_text)
+        except Exception:
+            return []
+
+    items_out: list[dict] = []
+    if root.tag == "recordinfo":
+        dataitems = root.findall("./datalist/dataitem") or root.findall("./dataitem")
+    else:
+        dataitems = root.findall(".//datalist/dataitem") or root.findall(".//dataitem")
+    for dataitem in dataitems:
+        dtype = clean_text(dataitem.get("datatype") or dataitem.findtext("datatype") or "")
+        sender = clean_text(dataitem.findtext("sourcename") or "")
+        time_str = clean_text(dataitem.findtext("sourcetime") or "")
+        item_title = clean_text(dataitem.findtext("datatitle") or "")
+        item_desc = clean_text(dataitem.findtext("datadesc") or "")
+        dataext = clean_text(dataitem.findtext("dataext") or "")
+        loc_node = dataitem.find("locitem")
+        nested_rec = _extract_recorditem_raw(dataitem)
+
+        if dtype == "17" and nested_rec.strip():
+            sub_items = _parse_record_items(nested_rec, _depth=_depth + 1)
+            body = f"[合并转发] {item_title or '聊天记录'}（共 {len(sub_items)} 条）"
+        elif loc_node is not None:
+            body, _ = _parse_location_node(loc_node)
+        elif dtype == "1":
+            body = item_desc or item_title or "[文本]"
+        elif dtype == "2":
+            body = f"[图片] {item_title}".strip()
+        elif dtype == "3":
+            body = f"[语音] {item_desc}".strip()
+        elif dtype == "4":
+            body = f"[视频] {item_title}".strip()
+        elif dtype == "5":
+            if item_title and item_desc:
+                body = f"[链接] {item_title}｜{item_desc}"
+            else:
+                body = f"[链接] {item_title or item_desc}".strip()
+        elif dtype == "8" or dataext or (dtype == "6" and _FILE_EXT_RE.search(item_title)):
+            body = f"[文件] {item_title or item_desc or '未命名文件'}"
+        elif dtype == "6":
+            body = f"[位置] {item_title or item_desc}".strip()
+        elif dtype == "19":
+            body = f"[小程序] {item_title or item_desc}".strip()
+        elif dtype in {"29", "51"}:
+            body = f"[视频号] {item_title or item_desc}".strip()
+        else:
+            joined = "｜".join(p for p in (item_title, item_desc) if p)
+            body = joined or "[消息]"
+
+        entry = {
+            "datatype": dtype or None,
+            "sender": sender or None,
+            "time": time_str or None,
+            "content": body,
+        }
+        items_out.append({k: v for k, v in entry.items() if v is not None})
+    return items_out
+
+
+def _extract_recorditem_raw(node) -> str:
+    if node is None:
+        return ""
+    rec_node = node.find("recorditem")
+    if rec_node is None:
+        rec_node = node.find(".//recorditem")
+    if rec_node is None:
+        return ""
+    if len(rec_node) > 0:
+        return ET.tostring(rec_node, encoding="unicode")
+    return rec_node.text or ""
+
+
+def _parse_merged_forward(appmsg, title: str, desc: str) -> tuple[str, list[dict]]:
+    record_raw = _extract_recorditem_raw(appmsg)
+    items = _parse_record_items(record_raw)
+    clean_title = _strip_upgrade_boilerplate(title) or "聊天记录"
+    if not items:
+        clean_desc = _strip_upgrade_boilerplate(desc)
+        summary = f"[合并转发] {clean_title}" + (f"｜{clean_desc}" if clean_desc else "")
+        return summary, []
+
+    display_cap = 500
+    lines = [f"[合并转发] {clean_title}（共 {len(items)} 条）"]
+    for item in items[:display_cap]:
+        prefix = " ".join(p for p in (item.get("time"), item.get("sender")) if p)
+        body = str(item.get("content") or "[消息]").replace("\n", " / ")
+        if prefix:
+            lines.append(f"    · [{prefix}]：{body}")
+        else:
+            lines.append(f"    · {body}")
+    if len(items) > display_cap:
+        lines.append(f"    · … 其余 {len(items) - display_cap} 条转发消息已省略")
+    return "\n".join(lines), items[:1000]
+
+
+def _parse_finder_live(text: str) -> dict | None:
+    root = xml_root(text)
+    if root is None:
+        return None
+    appmsg = root if root.tag == "appmsg" else (root.find("appmsg") or root.find(".//appmsg"))
+    if appmsg is None:
+        return None
+    live = appmsg.find("finderLive") or appmsg.find(".//finderLive")
+    if live is None:
+        return None
+    return {
+        "nickname": _finder_text(live, "nickname") or None,
+        "desc": _finder_text(live, "desc") or None,
+    }
+
+
+def _parse_app_message_details(text: str, *, _depth: int = 0) -> dict:
     root = xml_root(text)
     if root is None:
         plain = re.sub(r"<[^>]+>", " ", text or "")
         plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()
-        return plain if plain else "[文件/链接/卡片]"
+        return {
+            "content": plain if plain else "[文件/链接/卡片]",
+            "type": "文件/链接/卡片",
+            "appmsg_type": None,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
 
     appmsg = root if root.tag == "appmsg" else root.find("appmsg")
     if appmsg is None:
         appmsg = root.find(".//appmsg")
     if appmsg is None:
-        return "[文件/链接/卡片]"
+        return {
+            "content": "[文件/链接/卡片]",
+            "type": "文件/链接/卡片",
+            "appmsg_type": None,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
 
     app_type = clean_text(appmsg.findtext("type") or "")
     title = clean_text(appmsg.findtext("title") or "")
     desc = clean_text(appmsg.findtext("des") or "")
     url = clean_text(appmsg.findtext("url") or "")
 
-    # 引用回复
+    # 微信转账 / 红包 / 群收款（显式类型优先匹配）
+    if app_type in {"2000", "2001", "2002", "2003"}:
+        body, label, pay_info = _parse_wcpay_appmsg(appmsg, app_type, title, desc)
+        return {
+            "content": body,
+            "type": label,
+            "appmsg_type": app_type,
+            "pay_info": pay_info,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 合并转发聊天记录
+    if app_type == "19":
+        body, fwd_items = _parse_merged_forward(appmsg, title, desc)
+        return {
+            "content": body,
+            "type": "合并转发",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": fwd_items or None,
+            "finder_feed": None,
+        }
+
+    # 引用回复（支持递归还原非文本被引用消息）
     if app_type == "57":
         refer = appmsg.find("refermsg")
         if refer is None:
@@ -629,88 +1041,425 @@ def parse_app_message(text: str) -> str:
             clean_text(refer.findtext("displayname") or "")
             if refer is not None else ""
         )
-        ref_content = (
-            clean_text(refer.findtext("content") or "")
+        raw_ref_content = (
+            (refer.findtext("content") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
             if refer is not None else ""
         )
+        ref_content = clean_text(raw_ref_content)
         ref_type = (
             clean_text(refer.findtext("type") or "")
             if refer is not None else ""
         )
 
-        if not ref_content:
+        if not ref_content and not ref_type:
             ref_content = "[原引用内容未解析]"
-        elif ref_type and ref_type != "1" and ref_content.startswith("<"):
-            ref_content = f"[被引用消息 type={ref_type}]"
+        elif ref_type == "34":
+            tr = _voice_transcript({"message_content": raw_ref_content or ref_content})
+            ref_content = f"[语音] {tr}" if tr else "[语音]"
+        elif ref_type and ref_type != "1" and (
+            raw_ref_content.startswith("<") or ref_content.startswith("<") or not raw_ref_content
+        ):
+            if _depth < 2:
+                try:
+                    ref_type_int = int(ref_type)
+                    ref_src = raw_ref_content if raw_ref_content.startswith("<") else ref_content
+                    ref_parsed = parse_content(ref_type_int, ref_src, _depth=_depth + 1)
+                    if ref_parsed:
+                        ref_content = re.sub(r"\s*\n\s*", " / ", ref_parsed).strip()
+                    else:
+                        ref_content = f"[被引用消息 type={ref_type}]"
+                except (TypeError, ValueError):
+                    ref_content = f"[被引用消息 type={ref_type}]"
+            else:
+                ref_content = f"[被引用消息 type={ref_type}]"
+        elif not ref_content:
+            ref_content = "[原引用内容未解析]"
 
         reply = title or desc or "[引用回复]"
-        return f"{reply}\n    ↳ 引用 {ref_name or '对方'}：{ref_content}"
+        return {
+            "content": f"{reply}\n    ↳ 引用 {ref_name or '对方'}：{ref_content}",
+            "type": "文件/链接/卡片",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
 
     # 视频号分享通常是 local_type 49 + appmsg type 51。
-    # 不能让上面的“请升级微信”占位 URL 把它误判成普通链接。
     if app_type == "51":
         finder = _parse_finder_feed(text)
         if finder:
             author = finder.get("nickname") or finder.get("username") or ""
             finder_desc = finder.get("desc") or ""
             if author and finder_desc:
-                return f"[视频号] {author}：{finder_desc}"
-            if finder_desc:
-                return f"[视频号] {finder_desc}"
-            if author:
-                return f"[视频号] {author}"
-        return "[视频号分享]"
+                body = f"[视频号] {author}：{finder_desc}"
+            elif finder_desc:
+                body = f"[视频号] {finder_desc}"
+            elif author:
+                body = f"[视频号] {author}"
+            else:
+                body = "[视频号分享]"
+        else:
+            body = "[视频号分享]"
+        return {
+            "content": body,
+            "type": "视频号",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": finder,
+        }
 
+    # 文件
     if app_type == "6":
-        return f"[文件] {title}".strip()
+        return {
+            "content": f"[文件] {title}".strip(),
+            "type": "文件/链接/卡片",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
 
-    if url:
-        if title and desc:
-            return f"[链接] {title}｜{desc}"
-        if title:
-            return f"[链接] {title}"
-        return "[链接]"
+    # 实时位置共享
+    if app_type == "17":
+        detail = _strip_upgrade_boilerplate(title) or _strip_upgrade_boilerplate(desc)
+        return {
+            "content": f"[实时位置共享] {detail}".strip(),
+            "type": "位置",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
 
-    if title and desc:
-        return f"[卡片] {title}｜{desc}"
-    if title:
-        return f"[卡片] {title}"
-    if desc:
-        return f"[卡片] {desc}"
-    return "[文件/链接/卡片]"
+    # 收藏笔记
+    if app_type == "24":
+        note_items = _parse_record_items(_extract_recorditem_raw(appmsg))
+        if note_items:
+            lines = [f"[收藏笔记] {_strip_upgrade_boilerplate(title) or '笔记'}（共 {len(note_items)} 项）"]
+            for it in note_items[:50]:
+                lines.append(f"    · {it.get('content') or '[项]'}")
+            body = "\n".join(lines)
+        else:
+            detail = "｜".join(p for p in (_strip_upgrade_boilerplate(title), _strip_upgrade_boilerplate(desc)) if p)
+            body = f"[收藏笔记] {detail}".strip()
+        return {
+            "content": body,
+            "type": "收藏笔记",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": note_items or None,
+            "finder_feed": None,
+        }
 
-def parse_system_message(text: str) -> str:
-    text = clean_text(text)
-    if not text:
+    # 音乐分享
+    if app_type in {"3", "76"}:
+        t_clean = _strip_upgrade_boilerplate(title)
+        d_clean = _strip_upgrade_boilerplate(desc)
+        if t_clean and d_clean:
+            body = f"[音乐] {t_clean} - {d_clean}"
+        else:
+            body = f"[音乐] {t_clean or d_clean}".strip()
+        return {
+            "content": body,
+            "type": "音乐",
+            "appmsg_type": app_type,
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 视频号直播（显式或特征节点兜底）
+    if app_type == "63" or (not app_type and appmsg.find(".//finderLive") is not None) or (app_type not in {"5", "33", "36", "44", "48", "53"} and appmsg.find("./finderLive") is not None):
+        live = _parse_finder_live(text) or {}
+        author = live.get("nickname") or _strip_upgrade_boilerplate(title)
+        live_desc = live.get("desc") or _strip_upgrade_boilerplate(desc)
+        if author and live_desc and author != live_desc:
+            body = f"[视频号直播] {author}：{live_desc}"
+        elif author or live_desc:
+            body = f"[视频号直播] {author or live_desc}"
+        else:
+            body = "[视频号直播]"
+        return {
+            "content": body,
+            "type": "视频号直播",
+            "appmsg_type": app_type or "63",
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 小程序（显式或特征节点兜底）
+    if app_type in {"33", "36", "44", "48"} or (not app_type and appmsg.find(".//weappinfo") is not None) or (app_type != "53" and appmsg.find("./weappinfo") is not None):
+        src_name = (
+            clean_text(appmsg.findtext("sourcedisplayname") or "")
+            or clean_text(appmsg.findtext(".//appinfo/appname") or "")
+        )
+        t_clean = _strip_upgrade_boilerplate(title)
+        d_clean = _strip_upgrade_boilerplate(desc)
+        main = t_clean or d_clean
+        if src_name and main and src_name != main:
+            body = f"[小程序] {src_name}：{main}"
+        elif main or src_name:
+            body = f"[小程序] {main or src_name}"
+        else:
+            body = "[小程序]"
+        return {
+            "content": body,
+            "type": "小程序",
+            "appmsg_type": app_type or "33",
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 群接龙（显式或特征节点兜底）
+    if app_type == "53" or appmsg.find("./solitaire_info") is not None or (not app_type and appmsg.find(".//solitaire_info") is not None):
+        detail = _strip_upgrade_boilerplate(title) or _strip_upgrade_boilerplate(desc)
+        return {
+            "content": f"[群接龙] {detail}".strip(),
+            "type": "群接龙",
+            "appmsg_type": app_type or "53",
+            "pay_info": None,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 无 app_type 但含 <wcpayinfo> 兜底
+    if appmsg.find("./wcpayinfo") is not None or (not app_type and appmsg.find(".//wcpayinfo") is not None):
+        body, label, pay_info = _parse_wcpay_appmsg(appmsg, "2000", title, desc)
+        return {
+            "content": body,
+            "type": label,
+            "appmsg_type": app_type or "2000",
+            "pay_info": pay_info,
+            "forwarded_messages": None,
+            "finder_feed": None,
+        }
+
+    # 通用链接 / 卡片（过滤微信升级占位 URL）
+    t_clean = _strip_upgrade_boilerplate(title)
+    d_clean = _strip_upgrade_boilerplate(desc)
+    real_url = "" if _is_upgrade_placeholder_url(url) else url
+    if real_url:
+        if t_clean and d_clean and d_clean != t_clean:
+            body = f"[链接] {t_clean}｜{d_clean}"
+        elif t_clean or d_clean:
+            body = f"[链接] {t_clean or d_clean}"
+        else:
+            body = "[链接]"
+    elif t_clean and d_clean and d_clean != t_clean:
+        body = f"[卡片] {t_clean}｜{d_clean}"
+    elif t_clean or d_clean:
+        body = f"[卡片] {t_clean or d_clean}"
+    else:
+        body = "[文件/链接/卡片]"
+
+    return {
+        "content": body,
+        "type": "文件/链接/卡片",
+        "appmsg_type": app_type or None,
+        "pay_info": None,
+        "forwarded_messages": None,
+        "finder_feed": None,
+    }
+
+
+def parse_app_message(text: str) -> str:
+    return _parse_app_message_details(text)["content"]
+
+
+def _clean_system_markup(text: str) -> str:
+    s = _INLINE_TAG_CLEAN_RE.sub(r"\1", text or "")
+    s = _INLINE_IMG_TAG_RE.sub("", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", clean_text(s)).strip()
+
+
+def _resolve_wxid_display(wxid: str, nicks: dict | None = None, self_username: str | None = None) -> str:
+    uid = (wxid or "").strip()
+    if not uid:
+        return ""
+    if self_username and uid == self_username:
+        return "我"
+    if nicks and uid in nicks:
+        return str(nicks[uid] or uid)
+    return uid
+
+
+def parse_system_message(
+    text: str,
+    *,
+    nicks: dict | None = None,
+    self_username: str | None = None,
+) -> str:
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
         return "[系统消息]"
 
-    if "<sysmsg" in text and "revokemsg" in text:
-        root = xml_root(text)
+    if "<sysmsg" in raw and "revokemsg" in raw:
+        root = xml_root(raw)
         if root is not None:
-            content = clean_text(root.findtext(".//revokemsg/content") or "")
-            if content:
-                return f"[撤回] {content}"
-        m = re.search(r"<content>(.*?)</content>", text, re.S)
-        if m:
-            content = clean_text(
-                re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", m.group(1))
-            )
-            if content:
-                return f"[撤回] {content}"
+            for xpath in (".//revokemsg/replacemsg", ".//revokemsg/content"):
+                content = _clean_system_markup(root.findtext(xpath) or "")
+                if content:
+                    return f"[撤回] {content}"
+        for pat in (r"<replacemsg>(.*?)</replacemsg>", r"<content>(.*?)</content>"):
+            m = re.search(pat, raw, re.S)
+            if m:
+                content = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", m.group(1))
+                content = _clean_system_markup(content)
+                if content:
+                    return f"[撤回] {content}"
         return "[撤回了一条消息]"
 
-    if "<sysmsg" in text:
-        root = xml_root(text)
+    if "<sysmsg" in raw:
+        root = xml_root(raw)
         if root is not None:
-            for xpath in (".//content", ".//title", ".//tips"):
-                value = clean_text(root.findtext(xpath) or "")
+            sys_type = clean_text(root.get("type") or "")
+            pat_node = root.find(".//pat")
+            if sys_type == "pat" or pat_node is not None:
+                tpl = clean_text(
+                    (pat_node.findtext("template") if pat_node is not None else "")
+                    or root.findtext(".//pat//template")
+                    or ""
+                )
+                if tpl:
+                    def _sub_pat(m):
+                        return _resolve_wxid_display(m.group(1), nicks=nicks, self_username=self_username)
+                    rendered = re.sub(r"\$\{([^}]+)\}", _sub_pat, tpl)
+                    rendered = _clean_system_markup(rendered)
+                    if rendered:
+                        return f"[系统] {rendered}"
+                return "[系统] 拍了拍"
+
+            ct_node = root.find(".//content_template")
+            if ct_node is not None:
+                tpl = clean_text(ct_node.findtext("template") or "")
+                if tpl:
+                    link_map: dict[str, str] = {}
+                    for link in ct_node.findall(".//link_list/link"):
+                        lname = clean_text(link.get("name") or "")
+                        if not lname:
+                            continue
+                        members = [
+                            clean_text(n.text or "")
+                            for n in link.findall(".//memberlist/member/nickname")
+                            if clean_text(n.text or "")
+                        ]
+                        val = (
+                            "、".join(members)
+                            or clean_text(link.findtext("plain") or "")
+                            or clean_text(link.findtext("title") or "")
+                        )
+                        if val:
+                            link_map[lname] = val
+                    rendered = re.sub(
+                        r"\$([A-Za-z0-9_]+)\$",
+                        lambda m: link_map.get(m.group(1), ""),
+                        tpl,
+                    )
+                    rendered = _clean_system_markup(rendered)
+                    if rendered:
+                        return f"[系统] {rendered}"
+
+            for xpath in (".//replacemsg", ".//content", ".//title", ".//tips"):
+                value = _clean_system_markup(root.findtext(xpath) or "")
                 if value:
                     return f"[系统] {value}"
-        plain = re.sub(r"<[^>]+>", " ", text)
-        plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()
+        plain = _clean_system_markup(raw)
         return f"[系统] {plain}" if plain else "[系统消息]"
 
-    return f"[系统] {text}"
+    plain = _clean_system_markup(raw)
+    if plain and re.search(r"(?:撤回了一条消息|recalled a message)", plain, re.I):
+        return f"[撤回] {plain}"
+    return f"[系统] {plain}" if plain else "[系统消息]"
+
+
+def _parse_voip_message(text: str) -> tuple[str, dict | None]:
+    low_t = (text or "").lower()
+    root = xml_root(text)
+    room_type = ""
+    invite_type = ""
+    msg_txt = ""
+    if root is not None:
+        room_type = clean_text(root.findtext(".//roomtype") or root.get("roomtype") or "")
+        invite_type = clean_text(root.findtext(".//invitetype") or "")
+        for xpath in (".//VoIPBubbleMsg/msg", ".//msg", ".//content", ".//status"):
+            val = clean_text(root.findtext(xpath) or "")
+            if val:
+                msg_txt = val
+                break
+    elif text and "<" not in text:
+        msg_txt = clean_text(text)
+
+    if not msg_txt and "<" in (text or ""):
+        plain = re.sub(r"<[^>]+>", " ", text)
+        plain = re.sub(r"\s+", " ", clean_text(plain)).strip()
+        if plain and not plain.isdigit():
+            msg_txt = plain
+
+    if room_type == "0" or invite_type == "0" or "视频" in msg_txt or "视频" in low_t:
+        call_label = "视频通话"
+    elif room_type == "1" or invite_type == "1" or "语音" in msg_txt or "语音" in low_t:
+        call_label = "语音通话"
+    else:
+        call_label = "音视频通话"
+
+    content = f"[{call_label}] {msg_txt}" if msg_txt else f"[{call_label}]"
+    info = {
+        k: v for k, v in {
+            "call_type": call_label,
+            "status_text": msg_txt or None,
+        }.items() if v is not None
+    }
+    return content, (info or None)
+
+
+def _parse_card_message(text: str, *, is_wecom: bool = False) -> tuple[str, str, dict | None]:
+    root = xml_root(text)
+    if root is None:
+        label = "企业微信名片" if is_wecom else "名片"
+        return f"[{label}]", label, None
+
+    msg_node = root if root.tag == "msg" else (root.find(".//msg") or root)
+    nickname = clean_text(msg_node.get("nickname") or msg_node.findtext("nickname") or "")
+    alias = clean_text(msg_node.get("alias") or msg_node.findtext("alias") or "")
+    username = clean_text(msg_node.get("username") or msg_node.findtext("username") or "")
+    certinfo = clean_text(msg_node.get("certinfo") or msg_node.findtext("certinfo") or "")
+    company = clean_text(msg_node.get("openimdesc") or msg_node.findtext("openimdesc") or "")
+
+    wecom = bool(is_wecom or company or username.endswith("@openim"))
+    label = "企业微信名片" if wecom else "名片"
+    extras = []
+    if alias:
+        extras.append(f"微信号：{alias}")
+    if company:
+        extras.append(f"企业：{company}")
+    if certinfo:
+        extras.append(certinfo)
+
+    if nickname and extras:
+        content = f"[{label}] {nickname}（{'｜'.join(extras)}）"
+    elif nickname:
+        content = f"[{label}] {nickname}"
+    elif extras:
+        content = f"[{label}] {'｜'.join(extras)}"
+    else:
+        content = f"[{label}]"
+
+    info = {
+        k: v for k, v in {
+            "nickname": nickname or None,
+            "alias": alias or None,
+            "username": username or None,
+            "company": company or None,
+            "certinfo": certinfo or None,
+            "is_wecom": wecom,
+        }.items() if v is not None
+    }
+    return content, label, (info or None)
 
 
 GROUP_PREFIX_RE = re.compile(r"^(wxid_[0-9A-Za-z_-]+|[^:\r\n]+@chatroom):\s*")
@@ -726,43 +1475,124 @@ def strip_group_prefix(text: str):
     return m.group(1), text[m.end():]
 
 
+def _parse_message_details(
+    raw_type,
+    message_content,
+    compress_content=None,
+    *,
+    source=None,
+    group_prefix_strip: bool = False,
+    nicks: dict | None = None,
+    self_username: str | None = None,
+    _depth: int = 0,
+) -> dict:
+    t = low_type(raw_type)
+    ht = high_type(raw_type)
+    text = decode_blob(message_content)
+    if not text and compress_content not in (None, b"", ""):
+        text = decode_blob(compress_content)
+    if not text and source not in (None, b"", "") and t in {48, 49, 50, 10000, 10002}:
+        text = decode_blob(source)
+
+    if group_prefix_strip:
+        _, text = strip_group_prefix(text)
+        if not text and compress_content not in (None, b"", ""):
+            text = decode_blob(compress_content)
+            _, text = strip_group_prefix(text)
+
+    out = {
+        "content": "",
+        "type": TYPE_LABEL.get(t, str(t)),
+        "appmsg_type": None,
+        "pay_info": None,
+        "forwarded_messages": None,
+        "call_info": None,
+        "location_info": None,
+        "card_info": None,
+        "finder_feed": None,
+    }
+
+    if t == 1:
+        if text:
+            if "<appmsg" in text or text.lstrip().startswith("<msg"):
+                app_res = _parse_app_message_details(text, _depth=_depth)
+                if app_res["content"] and app_res["content"] != "[文件/链接/卡片]":
+                    out.update(app_res)
+                    return out
+            out["content"] = clean_text(text)
+            return out
+        out["content"] = "[文本]"
+        return out
+
+    if t == 49:
+        if ht in {2000, 2001, 2002, 2003} and "<appmsg" not in (text or "") and "<wcpayinfo" not in (text or ""):
+            app_res = _parse_wcpay_appmsg(ET.Element("appmsg"), str(ht), text, "")
+            out["content"] = app_res[0]
+            out["type"] = app_res[1]
+            out["pay_info"] = app_res[2]
+            out["appmsg_type"] = str(ht)
+            return out
+        app_res = _parse_app_message_details(text, _depth=_depth)
+        out.update(app_res)
+        return out
+
+    if t == 3:
+        out["content"] = "[图片]"
+        return out
+    if t == 34:
+        out["content"] = "[语音]"
+        return out
+    if t in {43, 62}:
+        out["content"] = "[视频]"
+        return out
+    if t in {47, 11000}:
+        out["content"] = "[动画表情]"
+        out["type"] = "动画表情"
+        return out
+    if t == 48:
+        root = xml_root(text)
+        loc_node = None
+        if root is not None:
+            loc_node = root if root.tag == "location" else root.find(".//location")
+        loc_text, loc_info = _parse_location_node(loc_node)
+        out["content"] = loc_text
+        out["location_info"] = loc_info
+        return out
+    if t == 50:
+        call_text, call_info = _parse_voip_message(text)
+        out["content"] = call_text
+        out["call_info"] = call_info
+        return out
+    if t in {42, 66}:
+        card_text, card_label, card_info = _parse_card_message(text, is_wecom=(t == 66))
+        out["content"] = card_text
+        out["type"] = card_label
+        out["card_info"] = card_info
+        return out
+    if t in SYSTEM_TYPE_CODES:
+        out["content"] = parse_system_message(text, nicks=nicks, self_username=self_username)
+        out["type"] = "系统消息"
+        return out
+
+    out["content"] = clean_text(text) if text else f"[消息 type={raw_type}]"
+    return out
+
+
 def parse_content(
     raw_type,
     message_content,
     compress_content=None,
     group_prefix_strip=False,
+    *,
+    _depth: int = 0,
 ) -> str:
-    t = low_type(raw_type)
-    text = decode_blob(message_content)
-    if not text and compress_content not in (None, b"", ""):
-        text = decode_blob(compress_content)
-
-    if group_prefix_strip:
-        _, text = strip_group_prefix(text)
-
-    if t == 1:
-        if text:
-            if "<appmsg" in text or text.lstrip().startswith("<msg"):
-                parsed = parse_app_message(text)
-                if parsed and parsed != "[文件/链接/卡片]":
-                    return parsed
-            return clean_text(text)
-        return "[文本]"
-    if t == 49:
-        return parse_app_message(text)
-    if t == 3:
-        return "[图片]"
-    if t == 34:
-        return "[语音]"
-    if t in {43, 62}:
-        return "[视频]"
-    if t == 47:
-        return "[动画表情]"
-    if t == 48:
-        return "[位置]"
-    if t == 10000:
-        return parse_system_message(text)
-    return clean_text(text) if text else f"[消息 type={raw_type}]"
+    return _parse_message_details(
+        raw_type,
+        message_content,
+        compress_content,
+        group_prefix_strip=group_prefix_strip,
+        _depth=_depth,
+    )["content"]
 
 def find_contact(db: WeChatDB, keyword: str):
     results = db.search_contact(keyword)
@@ -1141,7 +1971,7 @@ def resolve_sender(
     is_self = None
     used_group_prefix = False
 
-    if low_type(row.get("local_type")) == 10000:
+    if low_type(row.get("local_type")) in SYSTEM_TYPE_CODES:
         sender = "系统消息"
         status = "system"
     elif username is None:
@@ -1262,9 +2092,49 @@ def _resource_image_hash(db: WeChatDB, username: str, local_id) -> str:
         conn.close()
 
 
+def _load_resource_image_hashes(db: WeChatDB, username: str) -> dict[int, str]:
+    """批量从 message_resource.db 读取会话内全部 message_local_id -> fileHash 映射。"""
+    rel = _find_db_rel(db, "message_resource.db")
+    if not rel:
+        return {}
+
+    conn = db._open(rel)
+    try:
+        row = conn.execute(
+            "SELECT rowid FROM ChatName2Id WHERE user_name=? LIMIT 1",
+            (username,),
+        ).fetchone()
+        if not row:
+            return {}
+        chat_id = row[0]
+
+        out: dict[int, str] = {}
+        cur = conn.execute(
+            "SELECT message_local_id, packed_info FROM MessageResourceInfo WHERE chat_id=?",
+            (chat_id,),
+        )
+        for lid, packed in cur:
+            if lid in (None, ""):
+                continue
+            h = _extract_resource_hash(packed)
+            if h:
+                try:
+                    out[int(lid)] = h
+                except (TypeError, ValueError):
+                    pass
+        return out
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
 def _index_image_files(db: WeChatDB, username: str) -> dict[str, Path]:
+    account_dir = getattr(db, "account_dir", None)
+    if not account_dir:
+        return {}
     chat_md5 = hashlib.md5(username.encode("utf-8")).hexdigest()
-    base = Path(db.account_dir) / "msg" / "attach" / chat_md5
+    base = Path(account_dir) / "msg" / "attach" / chat_md5
     if not base.exists():
         return {}
 
@@ -1463,6 +2333,23 @@ def _ensure_cfg_dword(db: WeChatDB):
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _persist_image_key_safe(md: MediaDownloader, aes_key: str, xor_key=None):
+    """安全写入一次性沙箱内的图片密钥缓存，兼容单/双参上游签名。"""
+    persist = getattr(md, "_persist_key", None)
+    if not callable(persist):
+        return
+    try:
+        if xor_key is not None:
+            try:
+                persist(aes_key, xor_key)
+                return
+            except TypeError:
+                pass
+        persist(aes_key)
+    except Exception:
+        pass
+
+
 def _detect_image_keys_fast(md: MediaDownloader):
     """尽量快速获取图片 AES/XOR 密钥，不进入上游 120 秒监控等待。"""
     try:
@@ -1475,7 +2362,9 @@ def _detect_image_keys_fast(md: MediaDownloader):
         derived = md._derive_cfg_key()
         if derived:
             derived_xor = derived[1] if len(derived) > 1 and derived[1] is not None else None
-            return derived[0], (derived_xor or xor_key)
+            resolved_xor = derived_xor or xor_key
+            _persist_image_key_safe(md, derived[0], resolved_xor)
+            return derived[0], resolved_xor
 
         aes_key = None
         image_key = getattr(md, "_image_key", None)
@@ -1486,7 +2375,7 @@ def _detect_image_keys_fast(md: MediaDownloader):
         if not aes_key:
             aes_key = md._scan_aes_key(monitor=False)
             if aes_key:
-                md._persist_key(aes_key)
+                _persist_image_key_safe(md, aes_key, xor_key)
         if not aes_key:
             return None
         return aes_key, xor_key
@@ -1770,6 +2659,7 @@ def _write_image_from_row(
                                     "kind": "image",
                                     "path": str(out),
                                     "variant": "thumbnail-cache",
+                                    "wxgf_fallback": True,
                                     "previewable": True,
                                 }, None
                         try:
@@ -1965,6 +2855,11 @@ def _voice_transcript(row: dict) -> str:
             # 标准 XML: <voicetrans transtext="..." ... />
             if "voicetrans" in text_value.lower():
                 root = xml_root(text_value)
+                if root is None:
+                    try:
+                        root = ET.fromstring(f"<root>{text_value}</root>")
+                    except Exception:
+                        root = None
                 if root is not None:
                     node = root.find(".//voicetrans")
                     if node is not None:
@@ -1988,10 +2883,15 @@ def _voice_transcript(row: dict) -> str:
                 if not hit:
                     continue
                 transcript = hit.group(1)
-                try:
-                    transcript = bytes(transcript, "utf-8").decode("unicode_escape")
-                except Exception:
-                    pass
+                if "\\u" in transcript or "\\x" in transcript or "\\n" in transcript or '\\"' in transcript:
+                    try:
+                        transcript = re.sub(
+                            r"\\u([0-9a-fA-F]{4})",
+                            lambda m: chr(int(m.group(1), 16)),
+                            transcript,
+                        ).replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n")
+                    except Exception:
+                        pass
                 transcript = clean_text(transcript)
                 if transcript:
                     return transcript
@@ -2988,6 +3888,8 @@ def _export_chat_impl(
     progress_pct=None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ):
     def log(msg):
         if progress:
@@ -3041,9 +3943,26 @@ def _export_chat_impl(
         )
         smart_diff_enabled = bool(existing_map)
 
+    cache = index_cache if index_cache is not None else {}
+    pre_asr_bundle_key = None
+    pre_asr_cache_path = None
+    pre_asr_cache: dict | None = None
+    if smart_diff_enabled and transcribe_voices:
+        pre_asr_bundle_key = ("asr_bundle", selected_asr_model, norm_hotwords, str(gpu_engine_dir or ""))
+        if pre_asr_bundle_key in cache:
+            _pre_rec, pre_asr_cache_path, pre_asr_cache = cache[pre_asr_bundle_key]
+        else:
+            pre_asr_cache_path, pre_asr_cache = _load_asr_cache(out_root)
+            if index_cache is not None:
+                cache[pre_asr_bundle_key] = (None, pre_asr_cache_path, pre_asr_cache)
+
+    preloaded_image_index: dict[str, Path] | None = None
+
     # Smart diff for incremental mode when existing exports are present;
     # otherwise fall back to SQL pushdown via numeric sort_seq watermark.
     def _read_rows():
+        nonlocal preloaded_image_index
+        preloaded_image_index = None
         override = None
         diff_info = None
         wm_before = None
@@ -3053,6 +3972,49 @@ def _export_chat_impl(
                 raise EmptyConversationError("没有读取到该会话的消息。")
             override = len(index_rows)
             wm_before = load_watermark(out_root, username, base_chat_dir=base_chat_dir)
+            thumb_probe_state = {
+                "loaded": False,
+                "has_full_dat": False,
+                "resource_rel": "",
+                "resource_hashes": {},
+            }
+
+            def _can_upgrade_thumbnail_image(row: dict) -> bool:
+                nonlocal preloaded_image_index
+                if not thumb_probe_state["loaded"]:
+                    thumb_probe_state["loaded"] = True
+                    preloaded_image_index = _index_image_files(db, username)
+                    has_full_dat = any(
+                        name.endswith(".dat") and not name.endswith("_t.dat")
+                        for name in preloaded_image_index
+                    )
+                    thumb_probe_state["has_full_dat"] = has_full_dat
+                    if has_full_dat:
+                        rel = _find_db_rel(db, "message_resource.db") or ""
+                        thumb_probe_state["resource_rel"] = rel
+                        if rel:
+                            thumb_probe_state["resource_hashes"] = _load_resource_image_hashes(db, username)
+                if not thumb_probe_state["has_full_dat"]:
+                    return False
+                lid = row.get("local_id")
+                file_hash = ""
+                if lid not in (None, ""):
+                    try:
+                        lid_int = int(lid)
+                    except (TypeError, ValueError):
+                        lid_int = None
+                    if lid_int is not None:
+                        file_hash = thumb_probe_state["resource_hashes"].get(lid_int, "")
+                    if not file_hash and not thumb_probe_state["resource_rel"]:
+                        file_hash = _resource_image_hash(db, username, lid)
+                if not file_hash:
+                    file_hash = _extract_media_md5(row)
+                if not file_hash:
+                    return False
+                idx = preloaded_image_index or {}
+                fh_low = file_hash.lower()
+                return (f"{fh_low}_h.dat" in idx) or (f"{fh_low}.dat" in idx)
+
             retry_opts = (
                 {
                     "images": bool(export_images),
@@ -3061,9 +4023,28 @@ def _export_chat_impl(
                     "videos": bool(export_videos),
                     "transcribe": bool(transcribe_voices),
                     "retranscribe": bool(retranscribe),
+                    "can_upgrade_thumbnail_image": (
+                        _can_upgrade_thumbnail_image if export_images else None
+                    ),
+                    "is_voice_empty_cached": (
+                        (lambda sha: asr_engine.lookup_asr_cache(pre_asr_cache, sha, selected_asr_model, norm_hotwords) == "")
+                        if transcribe_voices and pre_asr_cache is not None
+                        else None
+                    ),
+                    "is_voice_positive_cached": (
+                        (lambda sha: bool(asr_engine.lookup_asr_cache(pre_asr_cache, sha, selected_asr_model, norm_hotwords)))
+                        if transcribe_voices and pre_asr_cache is not None
+                        else None
+                    ),
+                    "skip_asr_only_repair_when_no_new": not allow_repair_only_asr,
                 }
                 if overwrite_existing
                 else None
+            )
+            existing_schema_ver = (
+                int(existing_full_data.get("parser_schema_version") or 1)
+                if isinstance(existing_full_data, dict)
+                else 1
             )
             diff_info = classify_incremental_candidates(
                 index_rows,
@@ -3071,8 +4052,13 @@ def _export_chat_impl(
                 wm_before,
                 retry_media_opts=retry_opts,
                 date_range=date_spec,
+                existing_schema_version=(existing_schema_ver if overwrite_existing else None),
             )
-            needed = diff_info["missing_rows"] + diff_info["repair_rows"]
+            needed = (
+                diff_info["missing_rows"]
+                + diff_info["repair_rows"]
+                + diff_info.get("parse_upgrade_rows", [])
+            )
             needed_keys = {_msg_dedup_key(r) for r in needed}
             targets_by_db: dict[str, set[int] | None] = {}
             for r in needed:
@@ -3244,6 +4230,7 @@ def _export_chat_impl(
             "backfill_message_count": 0,
             "backfill_dates": {},
             "repaired_media_count": 0,
+            "upgraded_parse_count": 0,
             "missing_media_count": int(empty_summary.get("total_count") or 0),
             "missing_media_days": int(empty_summary.get("day_count") or 0),
             "missing_media_summary": empty_summary,
@@ -3273,7 +4260,13 @@ def _export_chat_impl(
                 (plan.watermark_before or {}).get("last_time_text")
                 or str((plan.watermark_before or {}).get("last_sort_seq") or "")
             )
-            if diff_info is not None:
+            deferred_n = int((diff_info or {}).get("deferred_asr_repair_count") or 0)
+            if deferred_n > 0:
+                log(
+                    f"没有新增消息，已跳过 {deferred_n} 条历史语音的后台模型重检（未启动 GPU/语音识别引擎；"
+                    f"上次已导出至 {last_text or '最新断点'}）。"
+                )
+            elif diff_info is not None:
                 log(f"没有新增或缺失消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
             else:
                 log(f"没有新增消息（上次已导出至 {last_text or '最新断点'}），跳过本次增量导出。")
@@ -3297,15 +4290,22 @@ def _export_chat_impl(
                 preview_str += f" 等共 {len(date_items)} 天"
             log(f"发现历史缺失记录（{preview_str}），将与新增消息一并查漏补缺。")
         if diff_info.get("repair_rows"):
-            if retranscribe:
-                log(f"检测到 {len(diff_info['repair_rows'])} 条历史消息需要补齐附件或重新识别语音，将顺便处理。")
-            else:
-                log(f"检测到 {len(diff_info['repair_rows'])} 条历史消息存在未导出成功的附件/语音转文字，将顺便尝试补齐。")
+            repair_total = len(diff_info["repair_rows"])
+            thumb_upgrade_n = int(diff_info.get("thumb_upgrade_count") or 0)
+            missing_repair_n = max(0, repair_total - thumb_upgrade_n)
+            if missing_repair_n > 0:
+                if retranscribe:
+                    log(f"检测到 {missing_repair_n} 条历史消息需要补齐附件或重新识别语音，将顺便处理。")
+                else:
+                    log(f"检测到 {missing_repair_n} 条历史消息存在未导出成功的附件/语音转文字，将顺便尝试补齐。")
+            if thumb_upgrade_n > 0:
+                log(f"检测到 {thumb_upgrade_n} 条历史缩略图本机已有原图缓存，将顺便自动升级为高清原图。")
+        if diff_info.get("parse_upgrade_rows"):
+            log(f"检测到 {len(diff_info['parse_upgrade_rows'])} 条历史特殊消息将按新版解析器自动升级（复用已有附件与语音转写）。")
         log(f"{plan.scope_label}：命中 {len(rows)}/{plan.total_rows} 条消息。")
     elif plan.mode != "full":
         log(f"{plan.scope_label}：命中 {len(rows)}/{plan.total_rows} 条消息。")
 
-    cache = index_cache if index_cache is not None else {}
     if "identity_bundle" in cache:
         self_username, nicks = cache["identity_bundle"]
     else:
@@ -3329,25 +4329,40 @@ def _export_chat_impl(
             row, is_group, username, target_name, nicks, self_username,
         )
         sender_counts[identity["sender_status"]] += 1
-        content = parse_content(raw_type, row.get("message_content"), row.get("compress_content"), group_prefix_strip=(is_group and used_group_prefix))
+        details = _parse_message_details(
+            raw_type,
+            row.get("message_content"),
+            row.get("compress_content"),
+            source=row.get("source"),
+            group_prefix_strip=(is_group and used_group_prefix),
+            nicks=nicks,
+            self_username=self_username,
+        )
         transcript = _voice_transcript(row) if t == 34 else ""
-        finder_feed = _finder_feed_from_row(row) if t == 49 else None
-        parsed.append({
+        finder_feed = details["finder_feed"] if t == 49 else None
+        if finder_feed is None and t == 49:
+            finder_feed = _finder_feed_from_row(row)
+        msg_type = "视频号" if finder_feed else details["type"]
+        item_dict = {
             "local_id": row.get("local_id"),
             "server_id": _json_message_id(row.get("server_id")),
             "source_db": row.get("_db_rel"),
             "real_sender_id": _json_message_id(row.get("real_sender_id")),
-            "type": "视频号" if finder_feed else TYPE_LABEL.get(t, str(t)),
+            "type": msg_type,
             "type_code": raw_type,
             **identity,
             "time": fmt_time(row.get("create_time")),
-            "content": content,
+            "content": details["content"],
             "sort_seq": row.get("sort_seq"),
             "transcript": transcript or None,
             "transcript_source": "wechat" if transcript else None,
             "media": None,
             "finder_feed": finder_feed,
-        })
+        }
+        for opt_key in ("pay_info", "forwarded_messages", "call_info", "location_info", "card_info"):
+            if details.get(opt_key) is not None:
+                item_dict[opt_key] = details[opt_key]
+        parsed.append(item_dict)
         if progress and idx % 2000 == 0:
             log(f"已处理 {idx}/{len(rows)} 条消息…")
 
@@ -3377,30 +4392,48 @@ def _export_chat_impl(
         )
 
     media_stats = _empty_media_stats()
+    parse_upgrade_keys = set((diff_info or {}).get("parse_upgrade_keys") or ())
+    repair_keys_set = set((diff_info or {}).get("repair_keys") or ())
+    parse_upgrade_only_keys = parse_upgrade_keys - repair_keys_set
 
     if export_images or export_files or export_voices or export_videos:
+        media_pairs = [
+            (r, m) for r, m in zip(rows, parsed)
+            if _msg_dedup_key(r) not in parse_upgrade_only_keys
+        ]
+        image_rows_exist = export_images and any(low_type(r.get("local_type")) == 3 for r, _m in media_pairs)
+        file_rows_exist = export_files and any(
+            low_type(r.get("local_type")) == 49
+            and str(m.get("content") or "").startswith("[文件]")
+            and m.get("type") != "合并转发"
+            for r, m in media_pairs
+        )
+        video_rows_exist = export_videos and any(
+            low_type(r.get("local_type")) in {43, 62}
+            or m.get("finder_feed") is not None
+            for r, m in media_pairs
+        )
+        voice_rows_exist = export_voices and any(low_type(r.get("local_type")) == 34 for r, _m in media_pairs)
+    else:
+        media_pairs = []
+        image_rows_exist = file_rows_exist = video_rows_exist = voice_rows_exist = False
+
+    if image_rows_exist or file_rows_exist or video_rows_exist or voice_rows_exist:
         if "media_downloader" in cache:
             md = cache["media_downloader"]
         else:
             md = MediaDownloader(db)
             cache["media_downloader"] = md
-        image_rows_exist = export_images and any(low_type(r.get("local_type")) == 3 for r in rows)
-        file_rows_exist = export_files and any(
-            low_type(r.get("local_type")) == 49 and parse_content(r.get("local_type"), r.get("message_content"), r.get("compress_content")).startswith("[文件]")
-            for r in rows
-        )
-        video_rows_exist = export_videos and any(
-            low_type(r.get("local_type")) in {43, 62}
-            or _finder_feed_from_row(r) is not None
-            for r in rows
-        )
-        voice_rows_exist = export_voices and any(low_type(r.get("local_type")) == 34 for r in rows)
         image_index, image_keys, file_index, video_index = {}, None, {}, {}
         image_failures, file_failures, voice_failures, video_failures = Counter(), Counter(), Counter(), Counter()
 
         if image_rows_exist:
-            log("正在定位本机图片缓存…")
-            image_index = _index_image_files(db, username)
+            if preloaded_image_index is not None:
+                image_index = preloaded_image_index
+                log("复用已索引的本机图片缓存。")
+            else:
+                log("正在定位本机图片缓存…")
+                image_index = _index_image_files(db, username)
             if "cfg_probe" in cache:
                 cfg_dword, cfg_error = cache["cfg_probe"]
                 log("复用已探测的图片解密配置。")
@@ -3408,24 +4441,37 @@ def _export_chat_impl(
                 log("正在准备图片解密配置…")
                 cfg_dword, cfg_error = _ensure_cfg_dword(db)
                 cache["cfg_probe"] = (cfg_dword, cfg_error)
+            has_digest = bool(getattr(db, "image_digest", None))
             if cfg_dword:
                 try:
                     md._cfg_dword = cfg_dword
                 except Exception:
                     pass
                 log("已获取图片解密配置。")
-            elif getattr(db, "image_digest", None):
+            elif has_digest:
                 log("已获取微信 4.2+ 图片解密摘要。")
-            elif cfg_error:
-                log(f"图片解密配置暂未获取：{cfg_error}")
             if image_index:
-                if "image_keys" in cache:
+                reused_keys = "image_keys" in cache
+                if reused_keys:
                     image_keys = cache["image_keys"]
-                    log("复用已探测的图片解密密钥。")
                 else:
                     image_keys = _detect_image_keys_fast(md)
                     cache["image_keys"] = image_keys
-                    log("图片解密密钥已就绪。" if image_keys else "未获取到图片解密密钥（可先在微信内点击原图查看后重试）；将优先回退导出微信明文缩略图。")
+                if image_keys:
+                    resolved_cfg = getattr(md, "_cfg_dword", None) or getattr(db, "cfg_dword", None)
+                    if resolved_cfg:
+                        cache["cfg_probe"] = (resolved_cfg, None)
+                    log("复用已探测的图片解密密钥。" if reused_keys else "图片解密密钥已就绪。")
+                else:
+                    if not cfg_dword and not has_digest and cfg_error:
+                        log(f"图片解密配置暂未获取：{cfg_error}")
+                    log(
+                        "复用已探测的图片解密密钥。"
+                        if reused_keys
+                        else "未获取到图片解密密钥（可先在微信内点击原图查看后重试）；将优先回退导出微信明文缩略图。"
+                    )
+            elif not cfg_dword and not has_digest and cfg_error:
+                log(f"图片解密配置暂未获取：{cfg_error}")
 
         if file_rows_exist:
             if "file_index" in cache:
@@ -3467,9 +4513,14 @@ def _export_chat_impl(
         manual_asr_tmpdir: tempfile.TemporaryDirectory | None = None
 
         try:
+            active_asr_model = selected_asr_model
+            asr_status_ok = True
+            asr_status_reason = ""
             if transcribe_voices and voice_rows_exist:
                 ok, reason = local_asr_status(selected_asr_model, gpu_engine_dir=gpu_engine_dir)
-                if not ok:
+                asr_status_ok = ok
+                asr_status_reason = reason
+                if not ok and not fallback_on_asr_startup_error:
                     raise RuntimeError(
                         reason
                         + "。请先安装本地语音识别模型后重新导出。"
@@ -3481,6 +4532,8 @@ def _export_chat_impl(
                     asr_recognizer, asr_cache_path, asr_cache = cache[asr_bundle_key]
                     if asr_recognizer is not None:
                         log(f"复用已加载的 {model_short} 本地语音识别模型。")
+                elif pre_asr_cache is not None and pre_asr_bundle_key == asr_bundle_key:
+                    asr_cache_path, asr_cache = pre_asr_cache_path, pre_asr_cache
                 else:
                     asr_cache_path, asr_cache = _load_asr_cache(Path(out_root))
                     if index_cache is not None:
@@ -3501,6 +4554,9 @@ def _export_chat_impl(
                     _check_cancelled(cancel_event)
                     _emit_pct(progress_pct, idx, total_rows_n * (2 if transcribe_voices and voice_rows_exist else 1))
 
+                if _msg_dedup_key(row) in parse_upgrade_only_keys:
+                    continue
+
                 t = low_type(row.get("local_type"))
                 if export_images and t == 3:
                     media_stats["images_requested"] += 1
@@ -3512,7 +4568,7 @@ def _export_chat_impl(
                         reason = reason or "未知原因"; image_failures[reason] += 1
                         msg["media"] = {"kind": "image", "available": False, "path": None, "reason": reason}
 
-                elif export_files and t == 49 and msg["content"].startswith("[文件]"):
+                elif export_files and t == 49 and msg["content"].startswith("[文件]") and msg.get("type") != "合并转发":
                     media_stats["files_requested"] += 1
                     media, reason = _copy_file_from_row(md, row, msg["content"], file_index, file_dir)
                     if media:
@@ -3715,6 +4771,7 @@ def _export_chat_impl(
                 log(f"正在进行本地语音转文字（待处理 {len(asr_targets)} 条）…")
 
             uncached_items: list[tuple[int, dict, dict, str]] = []
+            empty_cached_count = 0
             for asr_idx, (msg, media) in enumerate(asr_targets, 1):
                 _check_cancelled(cancel_event)
                 wav_for_asr = media.get("asr_wav_path") or (
@@ -3727,17 +4784,20 @@ def _export_chat_impl(
                     cached = None if retranscribe else asr_engine.lookup_asr_cache(
                         asr_cache,
                         voice_sha,
-                        selected_asr_model,
+                        active_asr_model,
                         norm_hotwords,
                     )
-                    if cached:
-                        msg["transcript"] = cached
-                        msg["transcript_source"] = "local_asr"
-                        media["transcript"] = cached
-                        media["transcript_source"] = "local_asr"
-                        media_stats["voice_transcripts"] += 1
-                        media_stats["voice_transcripts_local"] += 1
-                        media_stats["voice_transcripts_cached"] += 1
+                    if cached is not None:
+                        if cached:
+                            msg["transcript"] = cached
+                            msg["transcript_source"] = "local_asr"
+                            media["transcript"] = cached
+                            media["transcript_source"] = "local_asr"
+                            media_stats["voice_transcripts"] += 1
+                            media_stats["voice_transcripts_local"] += 1
+                            media_stats["voice_transcripts_cached"] += 1
+                        else:
+                            empty_cached_count += 1
                         _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
                     else:
                         uncached_items.append((asr_idx, msg, media, voice_sha))
@@ -3747,41 +4807,23 @@ def _export_chat_impl(
                     _emit_pct(progress_pct, total_rows_n + asr_idx, total_rows_n + len(asr_targets))
 
             if asr_targets and not uncached_items:
-                log("全部待处理语音均已命中本地转写缓存，无需加载语音识别引擎。")
+                if empty_cached_count > 0:
+                    log(f"全部待处理语音均已命中本地转写缓存（其中 {empty_cached_count} 条已确认无语音文字），无需加载语音识别引擎。")
+                else:
+                    log("全部待处理语音均已命中本地转写缓存，无需加载语音识别引擎。")
 
-            if uncached_items and asr_recognizer is None:
-                _check_cancelled(cancel_event)
-                if model_spec is None:
-                    model_spec = asr_engine.ASR_MODELS[selected_asr_model]
-                    model_short = model_spec["short_name"]
-                if model_spec.get("backend") == "gpu_worker":
-                    log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
-                    asr_recognizer = _create_local_asr_recognizer(
-                        selected_asr_model,
-                        hotwords=norm_hotwords,
-                        gpu_engine_dir=gpu_engine_dir,
-                    )
-                    gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
-                    vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
-                    log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
-                else:
-                    threads = asr_engine.default_asr_threads()
-                    log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
-                    asr_recognizer = _create_local_asr_recognizer(
-                        selected_asr_model,
-                        hotwords=norm_hotwords,
-                        num_threads=threads,
-                    )
-                    log("本地语音识别已就绪。")
-                if index_cache is not None and asr_bundle_key is not None:
-                    cache[asr_bundle_key] = (
-                        asr_recognizer,
-                        asr_cache_path,
-                        asr_cache,
-                    )
-                    own_asr_recognizer = False
-                else:
-                    own_asr_recognizer = True
+            repair_only_no_new = (
+                diff_info is not None
+                and not diff_info.get("missing_rows")
+                and not retranscribe
+                and not allow_repair_only_asr
+            )
+            if uncached_items and repair_only_no_new:
+                log(
+                    f"本次会话无新增聊天消息，跳过 {len(uncached_items)} 条历史语音的本地模型识别（未启动 GPU/语音识别引擎）；"
+                    "待有新消息或手动增量导出时再顺带补齐。"
+                )
+                uncached_items = []
 
             def _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason):
                 nonlocal asr_cache_dirty, asr_unsaved_count
@@ -3794,7 +4836,7 @@ def _export_chat_impl(
                     media_stats["voice_transcripts_local"] += 1
                     cache_key = asr_engine.make_asr_cache_key(
                         voice_sha,
-                        selected_asr_model,
+                        active_asr_model,
                         norm_hotwords,
                     )
                     if cache_key:
@@ -3808,6 +4850,127 @@ def _export_chat_impl(
                 else:
                     media_stats["voice_transcripts_failed"] += 1
                     asr_failures[asr_reason or "未知识别错误"] += 1
+                    if asr_engine.is_empty_transcript_reason(asr_reason):
+                        cache_key = asr_engine.make_asr_cache_key(
+                            voice_sha,
+                            active_asr_model,
+                            norm_hotwords,
+                        )
+                        if cache_key:
+                            asr_cache[cache_key] = ""
+                            asr_cache_dirty = True
+                            asr_unsaved_count += 1
+                            if asr_unsaved_count >= 24 and asr_cache_path:
+                                _save_asr_cache(asr_cache_path, asr_cache)
+                                asr_unsaved_count = 0
+                                asr_cache_dirty = False
+
+            if uncached_items and asr_recognizer is None:
+                _check_cancelled(cancel_event)
+                if model_spec is None:
+                    model_spec = asr_engine.ASR_MODELS[selected_asr_model]
+                    model_short = model_spec["short_name"]
+                try:
+                    if not asr_status_ok:
+                        raise RuntimeError(asr_status_reason or f"{model_short} 本地语音识别模型不可用")
+                    if model_spec.get("backend") == "gpu_worker":
+                        log(f"正在启动 {model_short} 显卡加速引擎（首次加载约需数秒）…")
+                        asr_recognizer = _create_local_asr_recognizer(
+                            selected_asr_model,
+                            hotwords=norm_hotwords,
+                            gpu_engine_dir=gpu_engine_dir,
+                        )
+                        gpu_name = getattr(asr_recognizer, "gpu_name", "") or "GPU"
+                        vram_free = getattr(asr_recognizer, "vram_free_mb", 0)
+                        log(f"{model_short} 已就绪（设备：{gpu_name}，剩余可用显存约 {vram_free} MB）。")
+                    else:
+                        threads = asr_engine.default_asr_threads()
+                        log(f"正在加载 {model_short} 本地语音识别模型（CPU，{threads} 线程）…")
+                        asr_recognizer = _create_local_asr_recognizer(
+                            selected_asr_model,
+                            hotwords=norm_hotwords,
+                            num_threads=threads,
+                        )
+                        log("本地语音识别已就绪。")
+                    if index_cache is not None and asr_bundle_key is not None:
+                        cache[asr_bundle_key] = (
+                            asr_recognizer,
+                            asr_cache_path,
+                            asr_cache,
+                        )
+                        own_asr_recognizer = False
+                    else:
+                        own_asr_recognizer = True
+                except ExportCancelledError:
+                    raise
+                except Exception as startup_exc:
+                    if not fallback_on_asr_startup_error:
+                        raise
+                    fallback_loaded = False
+                    if model_spec.get("backend") == "gpu_worker":
+                        fallback_model = asr_engine.DEFAULT_ASR_MODEL
+                        fb_spec = asr_engine.ASR_MODELS[fallback_model]
+                        ok_cpu, _cpu_reason = local_asr_status(fallback_model)
+                        if ok_cpu:
+                            cpu_bundle_key = ("asr_bundle", fallback_model, norm_hotwords, "")
+                            try:
+                                if cpu_bundle_key in cache and cache[cpu_bundle_key][0] is not None:
+                                    asr_recognizer, _fb_cp, _fb_c = cache[cpu_bundle_key]
+                                    own_asr_recognizer = False
+                                else:
+                                    threads = asr_engine.default_asr_threads()
+                                    log(
+                                        f"{model_short} 显卡引擎启动失败（{startup_exc}），"
+                                        f"已自动降级为内置 CPU 版「{fb_spec['short_name']}」（{threads} 线程）继续…"
+                                    )
+                                    asr_recognizer = _create_local_asr_recognizer(
+                                        fallback_model,
+                                        hotwords=norm_hotwords,
+                                        num_threads=threads,
+                                    )
+                                    if index_cache is not None:
+                                        cache[cpu_bundle_key] = (asr_recognizer, asr_cache_path, asr_cache)
+                                        own_asr_recognizer = False
+                                    else:
+                                        own_asr_recognizer = True
+                                active_asr_model = fallback_model
+                                fallback_loaded = True
+                            except ExportCancelledError:
+                                raise
+                            except Exception as cpu_exc:
+                                log(f"CPU 降级模型启动也失败（{cpu_exc}），本次先跳过语音转文字以优先保存新增聊天记录。")
+                        if fallback_loaded:
+                            still_uncached = []
+                            for u_idx, u_msg, u_media, u_sha in uncached_items:
+                                fb_cached = None if retranscribe else asr_engine.lookup_asr_cache(
+                                    asr_cache,
+                                    u_sha,
+                                    active_asr_model,
+                                    norm_hotwords,
+                                )
+                                if fb_cached is not None:
+                                    if fb_cached:
+                                        u_msg["transcript"] = fb_cached
+                                        u_msg["transcript_source"] = "local_asr"
+                                        u_media["transcript"] = fb_cached
+                                        u_media["transcript_source"] = "local_asr"
+                                        media_stats["voice_transcripts"] += 1
+                                        media_stats["voice_transcripts_local"] += 1
+                                        media_stats["voice_transcripts_cached"] += 1
+                                    else:
+                                        empty_cached_count += 1
+                                else:
+                                    still_uncached.append((u_idx, u_msg, u_media, u_sha))
+                            uncached_items = still_uncached
+                    if not fallback_loaded:
+                        log(
+                            f"语音识别引擎启动失败（{startup_exc}），"
+                            "本次先跳过语音转文字以优先保存新增聊天记录，待下次增量或手动导出时自动补齐。"
+                        )
+                        skip_reason = f"语音识别引擎启动失败（已跳过转写保留消息）：{startup_exc}"
+                        for _u_idx, u_msg, u_media, u_sha in uncached_items:
+                            _record_asr_outcome(u_msg, u_media, u_sha, "", skip_reason)
+                        uncached_items = []
 
             use_batch_gpu = hasattr(asr_recognizer, "transcribe_batch") and uncached_items
             if use_batch_gpu:
@@ -3826,7 +4989,7 @@ def _export_chat_impl(
                     for (_idx, msg, media, voice_sha), (asr_text, asr_reason) in zip(batch, batch_res):
                         _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
                         processed_uncached += 1
-                        done_total = media_stats["voice_transcripts_cached"] + processed_uncached
+                        done_total = media_stats["voice_transcripts_cached"] + empty_cached_count + processed_uncached
                         _emit_pct(progress_pct, total_rows_n + done_total, total_rows_n + len(asr_targets))
                     if progress and (
                         processed_uncached == len(batch)
@@ -3834,7 +4997,7 @@ def _export_chat_impl(
                         or processed_uncached == len(uncached_items)
                     ):
                         last_logged_uncached = processed_uncached
-                        done_total = media_stats["voice_transcripts_cached"] + processed_uncached
+                        done_total = media_stats["voice_transcripts_cached"] + empty_cached_count + processed_uncached
                         elapsed = time.monotonic() - t_asr_start
                         speed_hint = ""
                         if elapsed >= 0.5 and processed_uncached > 0:
@@ -3854,7 +5017,7 @@ def _export_chat_impl(
                         Path(media.get("asr_wav_path") or media["path"]),
                     )
                     _record_asr_outcome(msg, media, voice_sha, asr_text, asr_reason)
-                    done_total = media_stats["voice_transcripts_cached"] + step_i
+                    done_total = media_stats["voice_transcripts_cached"] + empty_cached_count + step_i
                     _emit_pct(progress_pct, total_rows_n + done_total, total_rows_n + len(asr_targets))
                     if progress and done_total % 20 == 0:
                         log(
@@ -3888,12 +5051,24 @@ def _export_chat_impl(
 
     added_count = len(parsed)
     repaired_media_count = 0
+    upgraded_parse_count = 0
     backfill_count = int((diff_info or {}).get("backfill_count") or 0)
     backfill_dates = dict((diff_info or {}).get("backfill_dates") or {})
     final_messages = parsed
     final_type_counts = type_counts
     final_sender_counts = dict(sender_counts)
     merged_from_existing = False
+
+    def _atomic_write_via_tmp(target_path: Path, writer_fn):
+        tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+        try:
+            writer_fn(tmp_path)
+            if target_path.exists():
+                _ensure_writable(target_path)
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     if plan.mode == "incremental" and overwrite_existing and (existing_full_data is not None or json_path.is_file()):
         existing_data = existing_full_data
@@ -3911,6 +5086,9 @@ def _export_chat_impl(
 
         if isinstance(existing_data, dict) and isinstance(existing_data.get("messages"), list):
             repair_keys = set((diff_info or {}).get("repair_keys") or ())
+            upgrade_only_keys = set((diff_info or {}).get("parse_upgrade_keys") or ()) - repair_keys
+            schema_upgrade_touched = False
+            wxgf_meta_marked = 0
             merged_map = {}
             for old_msg in existing_data["messages"]:
                 if isinstance(old_msg, dict):
@@ -3927,7 +5105,19 @@ def _export_chat_impl(
                     new_ok = bool(new_media and new_media.get("available") and new_media.get("path"))
                     old_is_reused = (old_media or {}).get("triage_status") == "reused"
                     new_wechat_ok = new_ok and not (new_media or {}).get("triage_status")
-                    media_upgraded = new_ok and ((not old_ok) or (old_is_reused and new_wechat_ok))
+                    old_variant = str((old_media or {}).get("variant") or "")
+                    new_variant = str((new_media or {}).get("variant") or "")
+                    thumb_upgraded = (
+                        old_ok
+                        and new_ok
+                        and old_variant in UPGRADEABLE_IMAGE_THUMB_VARIANTS
+                        and new_variant in {"high", "original"}
+                    )
+                    media_upgraded = new_ok and (
+                        (not old_ok)
+                        or (old_is_reused and new_wechat_ok)
+                        or thumb_upgraded
+                    )
                     old_tr = str(old_msg.get("transcript") or (old_media or {}).get("transcript") or "").strip()
                     new_tr = str(new_msg.get("transcript") or (new_media or {}).get("transcript") or "").strip()
                     tr_updated = bool(new_tr) and ((not old_tr) or (retranscribe and new_tr != old_tr))
@@ -3960,12 +5150,75 @@ def _export_chat_impl(
                                         updated_msg["media"]["transcript_source"] = updated_msg["transcript_source"]
                         merged_map[k] = updated_msg
                         repaired_media_count += 1
+                    elif (
+                        old_ok
+                        and new_ok
+                        and old_variant == "thumbnail-cache"
+                        and not (old_media or {}).get("wxgf_fallback")
+                        and bool((new_media or {}).get("wxgf_fallback"))
+                    ):
+                        updated_msg = dict(old_msg)
+                        updated_media = dict(old_media)
+                        updated_media["wxgf_fallback"] = True
+                        updated_msg["media"] = updated_media
+                        merged_map[k] = updated_msg
+                        wxgf_meta_marked += 1
+                elif k in upgrade_only_keys and k in merged_map:
+                    old_msg = merged_map[k]
+                    updated_msg = dict(old_msg)
+                    for field in (
+                        "type", "type_code", "content", "sender", "sender_username",
+                        "is_self", "sender_status", "finder_feed",
+                    ):
+                        if field in new_msg:
+                            updated_msg[field] = new_msg[field]
+                    for opt_field in (
+                        "pay_info", "forwarded_messages", "call_info",
+                        "location_info", "card_info",
+                    ):
+                        if opt_field in new_msg:
+                            updated_msg[opt_field] = new_msg[opt_field]
+                        else:
+                            updated_msg.pop(opt_field, None)
+                    if "media" in old_msg:
+                        updated_msg["media"] = old_msg["media"]
+                    if "transcript" in old_msg:
+                        updated_msg["transcript"] = old_msg["transcript"]
+                    if "transcript_source" in old_msg:
+                        updated_msg["transcript_source"] = old_msg["transcript_source"]
+                    schema_upgrade_touched = True
+                    if updated_msg != old_msg:
+                        merged_map[k] = updated_msg
+                        upgraded_parse_count += 1
                 else:
                     if k not in merged_map:
                         added_count += 1
                     merged_map[k] = new_msg
 
-            if diff_info is not None and added_count == 0 and repaired_media_count == 0:
+            existing_schema_ver = int(existing_data.get("parser_schema_version") or 1)
+            need_schema_bump = schema_upgrade_touched or (
+                existing_schema_ver < PARSER_SCHEMA_VERSION and bool(upgrade_only_keys)
+            )
+            if (
+                diff_info is not None
+                and added_count == 0
+                and repaired_media_count == 0
+                and upgraded_parse_count == 0
+                and not need_schema_bump
+            ):
+                if wxgf_meta_marked > 0 and json_path.is_file():
+                    updated_existing = dict(existing_data)
+                    updated_existing["messages"] = [
+                        merged_map.get(_msg_dedup_key(m), m) if isinstance(m, dict) else m
+                        for m in existing_data["messages"]
+                    ]
+                    _atomic_write_via_tmp(
+                        json_path,
+                        lambda p: p.write_text(
+                            json.dumps(updated_existing, ensure_ascii=False, indent=2),
+                            encoding="utf-8-sig",
+                        ),
+                    )
                 log("没有新增或缺失消息，且历史缺失附件仍未下载就绪，跳过覆盖原文件。")
                 _emit_pct(progress_pct, 1, 1)
                 return _empty_incremental_result(True, False)
@@ -3995,17 +5248,6 @@ def _export_chat_impl(
             attachment_triage.save_triage_ledger(chat_dir, triage_replay.ledger)
 
     scope_note = plan.scope_label if plan.mode == "range" else None
-
-    def _atomic_write_via_tmp(target_path: Path, writer_fn):
-        tmp_path = target_path.with_name(f".{target_path.name}.tmp")
-        try:
-            writer_fn(tmp_path)
-            if target_path.exists():
-                _ensure_writable(target_path)
-            os.replace(tmp_path, target_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
 
     _atomic_write_via_tmp(
         txt_path,
@@ -4090,6 +5332,7 @@ def _export_chat_impl(
         with p.open("w", encoding="utf-8-sig") as f:
             json.dump({
                 "exporter_version": APP_VERSION,
+                "parser_schema_version": PARSER_SCHEMA_VERSION,
                 "chat_type": "group" if is_group else "private",
                 "chat_name": target_name,
                 "export_mode": "full" if merged_from_existing else plan.mode,
@@ -4146,6 +5389,8 @@ def _export_chat_impl(
             extras.append(f"含历史补漏 {backfill_count} 条")
         if repaired_media_count > 0:
             extras.append(f"补齐附件/转写 {repaired_media_count} 条")
+        if upgraded_parse_count > 0:
+            extras.append(f"升级解析历史特殊消息 {upgraded_parse_count} 条")
         extra_str = f"（{'，'.join(extras)}）" if extras else ""
         log(f"增量合并完成：本次新增 {added_count} 条{extra_str}，已更新原文件（当前共 {len(final_messages)} 条消息）")
     else:
@@ -4197,6 +5442,7 @@ def _export_chat_impl(
         "backfill_message_count": backfill_count,
         "backfill_dates": backfill_dates,
         "repaired_media_count": repaired_media_count,
+        "upgraded_parse_count": upgraded_parse_count,
         "missing_media_count": int(missing_media_summary.get("total_count") or 0),
         "missing_media_days": int(missing_media_summary.get("day_count") or 0),
         "missing_media_summary": missing_media_summary,
@@ -4712,6 +5958,8 @@ def _export_all_chats_impl(
     progress_pct=None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ):
     def log(message):
         if progress:
@@ -4811,6 +6059,8 @@ def _export_all_chats_impl(
                     cancel_event=cancel_event,
                     overwrite_existing=overwrite_existing,
                     gpu_engine_dir=gpu_engine_dir,
+                    allow_repair_only_asr=allow_repair_only_asr,
+                    fallback_on_asr_startup_error=fallback_on_asr_startup_error,
                 )
             except ExportCancelledError:
                 raise
@@ -4855,6 +6105,7 @@ def _export_all_chats_impl(
                     entry.update({
                         "status": "exported",
                         "relative_folder": rel_folder,
+                        "upgraded_parse_count": int(result.get("upgraded_parse_count") or 0),
                         "message_count": result["message_count"],
                         "output_dir": result["output_dir"],
                         "txt": result["txt"],
@@ -4952,6 +6203,8 @@ def export_all_chats(
     progress_pct=None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ):
     """Export all reliably identified local private/group conversations."""
     parse_date_range(start_date, end_date)
@@ -4999,6 +6252,8 @@ def export_all_chats(
                 progress_pct=progress_pct,
                 overwrite_existing=overwrite_existing,
                 gpu_engine_dir=gpu_engine_dir,
+                allow_repair_only_asr=allow_repair_only_asr,
+                fallback_on_asr_startup_error=fallback_on_asr_startup_error,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -5036,6 +6291,8 @@ def _export_selected_chats_impl(
     progress_pct=None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ) -> dict:
     def log(message):
         if progress:
@@ -5177,6 +6434,8 @@ def _export_selected_chats_impl(
                         cancel_event=cancel_event,
                         overwrite_existing=overwrite_existing,
                         gpu_engine_dir=gpu_engine_dir,
+                        allow_repair_only_asr=allow_repair_only_asr,
+                        fallback_on_asr_startup_error=fallback_on_asr_startup_error,
                     ),
                     retries=1,
                     delay=2.5,
@@ -5222,6 +6481,7 @@ def _export_selected_chats_impl(
                         "status": "exported",
                         "name": res.get("chat_name") or disp_name,
                         "added_message_count": added_n,
+                        "upgraded_parse_count": int(res.get("upgraded_parse_count") or 0),
                         "message_count": msg_n,
                         "output_dir": res.get("output_dir"),
                         "json": res.get("json"),
@@ -5288,6 +6548,8 @@ def export_selected_chats(
     progress_pct=None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ) -> dict:
     """Export incremental updates for multiple user-selected chats sharing DB & GPU engine."""
     parse_date_range(start_date, end_date)
@@ -5327,6 +6589,8 @@ def export_selected_chats(
                 progress_pct=progress_pct,
                 overwrite_existing=overwrite_existing,
                 gpu_engine_dir=gpu_engine_dir,
+                allow_repair_only_asr=allow_repair_only_asr,
+                fallback_on_asr_startup_error=fallback_on_asr_startup_error,
             )
     except BaseException:
         _cleanup_sensitive_workdir(workdir, progress=progress)
@@ -5364,6 +6628,8 @@ def export_chat(
     contact: dict | None = None,
     overwrite_existing: bool = True,
     gpu_engine_dir: str | None = None,
+    allow_repair_only_asr: bool = True,
+    fallback_on_asr_startup_error: bool = False,
 ):
     parse_date_range(start_date, end_date)
     # 导出前顺便清理本项目上次异常退出留下、且已确认失效的工作目录。
@@ -5407,6 +6673,8 @@ def export_chat(
                 progress_pct=progress_pct,
                 overwrite_existing=overwrite_existing,
                 gpu_engine_dir=gpu_engine_dir,
+                allow_repair_only_asr=allow_repair_only_asr,
+                fallback_on_asr_startup_error=fallback_on_asr_startup_error,
             )
     except BaseException:
         # KeyboardInterrupt / SystemExit 也先尽力删除本次敏感工作目录，再原样抛出。

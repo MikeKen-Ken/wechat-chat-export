@@ -1097,6 +1097,18 @@ def create_local_asr_recognizer(
     return LocalASRRecognizer(mid, recognizer, hotwords=norm_hotwords)
 
 
+EMPTY_TRANSCRIPT_REASONS = frozenset({
+    "GPU 语音识别未返回文字",
+    "本地语音识别未返回文字",
+    "WAV 没有音频采样",
+})
+
+
+def is_empty_transcript_reason(reason: str | None) -> bool:
+    """Return True only when ASR ran cleanly on audio containing no recognizable speech."""
+    return str(reason or "").strip() in EMPTY_TRANSCRIPT_REASONS
+
+
 def make_asr_cache_key(
     voice_sha256: str,
     model_id: str | None = None,
@@ -1119,6 +1131,7 @@ def lookup_asr_cache(
     model_id: str | None = None,
     hotwords: str = "",
 ) -> str | None:
+    """Lookup cached ASR outcome: non-empty str = hit, '' = confirmed empty speech, None = miss."""
     if not voice_sha256 or not cache:
         return None
     mid = normalize_model_id(model_id)
@@ -1139,9 +1152,9 @@ def read_asr_cache_file(path: Path) -> dict:
                 data = json.load(f)
             if isinstance(data, dict):
                 return {
-                    str(k): str(v)
+                    str(k): (v if v.strip() else "")
                     for k, v in data.items()
-                    if isinstance(k, str) and isinstance(v, str) and v.strip()
+                    if isinstance(k, str) and isinstance(v, str)
                 }
     except Exception:
         pass
